@@ -1,0 +1,295 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.net
+import std.strings
+import std.testing
+
+@Test
+fun TestSqsLoopbackLifecycleAndErrors(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => {
+			listener.Close()
+			t.Fail("LocalAddr failed: " + e.ToString())
+			return
+		}
+	}
+	let srvTask = spawn {
+		var l = listener
+		var seenAuth = 0
+		var handled: I64 = 0
+		for handled < 5 {
+			let stream = match l.Accept() {
+				.Ok(s) => s
+				.Err(_) => break
+			}
+			match T_ReadHttpRequest(stream) {
+				.Ok(pair) => {
+					let hLow = pair.0.ToAsciiLower()
+					if hLow.Contains("authorization: aws4-hmac-sha256 ") && hLow.Contains("x-amz-security-token: tok-123") {
+						seenAuth += 1
+					}
+					if handled == 0 {
+						T_SendHttpResponse(stream, 200, "OK", "text/xml", "<SendMessageResponse><SendMessageResult><MessageId>id-42</MessageId><MD5OfMessageBody>md5-42</MD5OfMessageBody></SendMessageResult></SendMessageResponse>")
+					} else if handled == 1 {
+						T_SendHttpResponse(stream, 200, "OK", "text/xml", "<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>id-42</MessageId><ReceiptHandle>rh-42</ReceiptHandle><MD5OfBody>md5-42</MD5OfBody><Body>hello sqs</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>")
+					} else if handled == 2 {
+						T_SendHttpResponse(stream, 200, "OK", "text/xml", "<DeleteMessageResponse></DeleteMessageResponse>")
+					} else if handled == 3 {
+						T_SendHttpResponse(stream, 400, "Bad Request", "text/xml", "<ErrorResponse><Error><Code>InvalidParameterValue</Code><Message>bad queue param</Message></Error></ErrorResponse>")
+					} else {
+						// Oversized response (> 128 bytes limit configured below).
+						let big = "<SendMessageResponse><SendMessageResult><MessageId>" + "X".Repeat(256) + "</MessageId></SendMessageResult></SendMessageResponse>"
+						T_SendHttpResponse(stream, 200, "OK", "text/xml", big)
+					}
+				}
+				.Err(_) => {
+					var s = stream
+					s.Close()
+				}
+			}
+			handled += 1
+		}
+		seenAuth
+	}
+
+	let cfg = AwsConfig{
+		region: "us-east-1"
+		accessKeyId: "AKIDSQS"
+		secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYSQSKEY1234"
+		sessionToken: "tok-123"
+		endpointOverride: "http://127.0.0.1:" + port.ToString()
+		maxResponseBytes: 16777216
+		timeoutMs: 5000
+	}
+	let sqs = match SqsClient.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("SqsClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	let qUrl = "http://127.0.0.1:" + port.ToString() + "/123/demo"
+	let sent = match sqs.SendMessage(qUrl, "hello sqs", 0) {
+		.Ok(r) => r
+		.Err(e) => {
+			sqs.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("SendMessage failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sent.messageId, "id-42")
+	t.Equal(sent.md5OfBody, "md5-42")
+
+	let msgs = match sqs.ReceiveMessages(qUrl, 5, 0) {
+		.Ok(m) => m
+		.Err(e) => {
+			sqs.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("ReceiveMessages failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(msgs.Len(), 1)
+	t.Equal(msgs[0].body, "hello sqs")
+	t.Equal(msgs[0].receiptHandle, "rh-42")
+
+	match sqs.DeleteMessage(qUrl, "rh-42") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DeleteMessage failed: " + e.ToString())
+	}
+
+	match sqs.SendMessage(qUrl, "trigger-400", 0) {
+		.Ok(_) => t.Fail("expected 400 Service error")
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), "Service")
+			t.Equal(e.code, "InvalidParameterValue")
+			t.Equal(e.statusCode, 400)
+		}
+	}
+	sqs.Close()
+
+	// Oversized response must return LimitExceeded.
+	var tinyCfg = cfg
+	tinyCfg.maxResponseBytes = 128
+	let tinySqs = match SqsClient.New(tinyCfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("tiny SqsClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	match tinySqs.SendMessage(qUrl, "too-big", 0) {
+		.Ok(_) => t.Fail("oversized response must fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
+	}
+	tinySqs.Close()
+	listener.Close()
+	let authSeen = srvTask.Join()
+	t.Equal(authSeen, 5)
+}
+
+@Test
+fun TestDynamoAndSesLoopback(t: ^testing.Test) {
+	var listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = match listener.LocalAddr() {
+		.Ok(a) => a.port as I64
+		.Err(e) => {
+			listener.Close()
+			t.Fail("LocalAddr failed: " + e.ToString())
+			return
+		}
+	}
+	let srvTask = spawn {
+		var l = listener
+		var targetsOk = 0
+		var handled: I64 = 0
+		for handled < 6 {
+			let stream = match l.Accept() {
+				.Ok(s) => s
+				.Err(_) => break
+			}
+			match T_ReadHttpRequest(stream) {
+				.Ok(pair) => {
+					let hLow = pair.0.ToAsciiLower()
+					if handled == 0 && hLow.Contains("x-amz-target: dynamodb_20120810.putitem") {
+						targetsOk += 1
+						T_SendHttpResponse(stream, 200, "OK", "application/x-amz-json-1.0", "{}")
+					} else if handled == 1 && hLow.Contains("x-amz-target: dynamodb_20120810.getitem") {
+						targetsOk += 1
+						T_SendHttpResponse(stream, 200, "OK", "application/x-amz-json-1.0", "{\"Item\":{\"pk\":{\"S\":\"u1\"},\"role\":{\"S\":\"admin\"}}}")
+					} else if handled == 2 && hLow.Contains("x-amz-target: dynamodb_20120810.query") {
+						targetsOk += 1
+						T_SendHttpResponse(stream, 200, "OK", "application/x-amz-json-1.0", "{\"Items\":[{\"pk\":{\"S\":\"u1\"}}],\"Count\":1,\"ScannedCount\":1}")
+					} else if handled == 3 && hLow.Contains("x-amz-target: dynamodb_20120810.deleteitem") {
+						targetsOk += 1
+						T_SendHttpResponse(stream, 200, "OK", "application/x-amz-json-1.0", "{}")
+					} else if handled == 4 && hLow.Contains("x-amz-target: dynamodb_20120810.getitem") {
+						targetsOk += 1
+						T_SendHttpResponse(stream, 400, "Bad Request", "application/x-amz-json-1.0", "{\"__type\":\"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException\",\"message\":\"check failed\"}")
+					} else {
+						if pair.1.Contains("Action=SendEmail") && hLow.Contains("authorization: aws4-hmac-sha256 ") {
+							targetsOk += 1
+						}
+						T_SendHttpResponse(stream, 200, "OK", "text/xml", "<SendEmailResponse><SendEmailResult><MessageId>ses-msg-99</MessageId></SendEmailResult></SendEmailResponse>")
+					}
+				}
+				.Err(_) => {
+					var s = stream
+					s.Close()
+				}
+			}
+			handled += 1
+		}
+		targetsOk
+	}
+
+	let cfg = AwsConfig{
+		region: "us-east-1"
+		accessKeyId: "AKIDDYNAMO"
+		secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYDYNAMOKEY1"
+		endpointOverride: "http://127.0.0.1:" + port.ToString()
+		timeoutMs: 5000
+	}
+	let ddb = match DynamoClient.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("DynamoClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	match ddb.PutItem("Users", "{\"pk\":{\"S\":\"u1\"},\"role\":{\"S\":\"admin\"}}") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("PutItem failed: " + e.ToString())
+	}
+	let item = match ddb.GetItem("Users", "{\"pk\":{\"S\":\"u1\"}}", true) {
+		.Ok(v) => v
+		.Err(e) => {
+			ddb.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("GetItem failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(item ?? "", "{\"pk\":{\"S\":\"u1\"},\"role\":{\"S\":\"admin\"}}")
+
+	let q = match ddb.Query("Users", "pk = :pk", "{\":pk\":{\"S\":\"u1\"}}", 10) {
+		.Ok(r) => r
+		.Err(e) => {
+			ddb.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("Query failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(q.count, 1)
+	t.Equal(q.items.Len(), 1)
+
+	match ddb.DeleteItem("Users", "{\"pk\":{\"S\":\"u1\"}}") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("DeleteItem failed: " + e.ToString())
+	}
+	match ddb.GetItem("Users", "{\"pk\":{\"S\":\"missing\"}}", false) {
+		.Ok(_) => t.Fail("expected DynamoDB Service error")
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), "Service")
+			t.Equal(e.code, "ConditionalCheckFailedException")
+		}
+	}
+	ddb.Close()
+
+	let ses = match SesClient.New(cfg) {
+		.Ok(c) => c
+		.Err(e) => {
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("SesClient.New failed: " + e.ToString())
+			return
+		}
+	}
+	let mid = match ses.SendEmail(SesEmail{
+		source: "noreply@example.com"
+		toAddresses: ["dev@example.com"]
+		subject: "Deploy Notice"
+		textBody: "All checks green."
+	}) {
+		.Ok(id) => id
+		.Err(e) => {
+			ses.Close()
+			listener.Close()
+			_ = srvTask.Join()
+			t.Fail("SendEmail failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(mid, "ses-msg-99")
+	ses.Close()
+
+	listener.Close()
+	let okTargets = srvTask.Join()
+	t.Equal(okTargets, 6)
+}

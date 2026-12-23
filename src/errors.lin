@@ -1,0 +1,126 @@
+//! Structured error model for the AWS SDK.
+
+/// Machine-matchable category for AWS SDK failures.
+pub enum AwsErrorKind {
+	InvalidConfig
+	Auth
+	Http
+	Service
+	Parse
+	LimitExceeded
+}
+
+def AwsErrorKind: ToString {
+	/// Returns the canonical name of this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidConfig => "InvalidConfig"
+			.Auth => "Auth"
+			.Http => "Http"
+			.Service => "Service"
+			.Parse => "Parse"
+			.LimitExceeded => "LimitExceeded"
+		}
+	}
+}
+
+/// Structured error returned by SigV4 signing and AWS service clients.
+///
+/// Error messages never include `secretAccessKey` or `sessionToken`.
+pub struct AwsError {
+	pub kind: AwsErrorKind
+	pub code: String
+	pub message: String
+	pub statusCode: I64 = 0
+}
+
+def AwsError {
+	/// Constructs a new `AwsError`.
+	@NoGC
+	pub fun New(kind: AwsErrorKind, code: String, message: String, statusCode: I64) -> AwsError {
+		AwsError{
+			kind: kind
+			code: code
+			message: message
+			statusCode: statusCode
+		}
+	}
+
+	/// Creates an `.InvalidConfig` error.
+	@NoGC
+	pub fun InvalidConfig(code: String, message: String) -> AwsError {
+		AwsError{
+			kind: .InvalidConfig
+			code: code
+			message: message
+			statusCode: 0
+		}
+	}
+
+	/// Creates an `.Auth` error.
+	@NoGC
+	pub fun Auth(code: String, message: String, statusCode: I64) -> AwsError {
+		AwsError{
+			kind: .Auth
+			code: code
+			message: message
+			statusCode: statusCode
+		}
+	}
+
+	/// Creates an `.Http` error.
+	@NoGC
+	pub fun Http(code: String, message: String, statusCode: I64) -> AwsError {
+		AwsError{
+			kind: .Http
+			code: code
+			message: message
+			statusCode: statusCode
+		}
+	}
+
+	/// Creates a `.Service` error returned by AWS XML/JSON error payloads.
+	@NoGC
+	pub fun Service(code: String, message: String, statusCode: I64) -> AwsError {
+		AwsError{
+			kind: .Service
+			code: code
+			message: message
+			statusCode: statusCode
+		}
+	}
+
+	/// Creates a `.Parse` error.
+	@NoGC
+	pub fun Parse(code: String, message: String) -> AwsError {
+		AwsError{
+			kind: .Parse
+			code: code
+			message: message
+			statusCode: 0
+		}
+	}
+
+	/// Creates a `.LimitExceeded` error.
+	@NoGC
+	pub fun LimitExceeded(code: String, message: String) -> AwsError {
+		AwsError{
+			kind: .LimitExceeded
+			code: code
+			message: message
+			statusCode: 0
+		}
+	}
+}
+
+def AwsError: ToString {
+	/// Formats as `"aws [<Kind>] <code>: <message>"`.
+	pub fun ToString(self) -> String {
+		let base = if self.code.Len() > 0 { "aws [" + self.kind.ToString() + "] " + self.code + ": " + self.message } else { "aws [" + self.kind.ToString() + "]: " + self.message }
+		if self.statusCode > 0 {
+			base + " (status " + self.statusCode.ToString() + ")"
+		} else {
+			base
+		}
+	}
+}

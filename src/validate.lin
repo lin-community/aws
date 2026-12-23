@@ -1,0 +1,321 @@
+//! Pure Sans-IO input validation, RFC 3986 percent-encoding, and endpoint parsing.
+//!
+//! Works across all build targets (including `wasm32`/`js`) with zero IO and zero threads.
+
+import crypto
+import std.strings
+
+const HEX_UPPER: Slice[U8] = b"0123456789ABCDEF"
+
+/// Empty string SHA-256 hex digest.
+pub const EMPTY_PAYLOAD_SHA256: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/// Parsed and validated HTTP/HTTPS endpoint URL.
+pub struct ParsedEndpoint {
+	pub scheme: String
+	pub host: String
+	pub port: I64
+	pub authority: String
+	pub basePath: String
+	pub baseUrl: String
+}
+
+/// Returns `true` if `s` contains CR, LF, NUL, or any ASCII control byte (`< 0x20` or `0x7F`).
+@NoGC
+pub fun HasControlChars(s: String) -> Bool {
+	let n = s.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < 0x20u8 || b == 0x7fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsAsciiDigit(b: U8) -> Bool {
+	b >= b'0' && b <= b'9'
+}
+
+@NoGC
+fun IsHexByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+}
+
+@NoGC
+fun IsValidHeaderNameByte(b: U8) -> Bool {
+	if b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' {
+		return true
+	}
+	b == b'-' || b == b'_' || b == b'.' || b == b'!' || b == b'#' || b == b'$' || b == b'%' || b == b'&' || b == b'\'' || b == b'*' || b == b'+' || b == b'^' || b == b'`' || b == b'|' || b == b'~'
+}
+
+fun ValidateHeaderName(name: String) -> Bool {
+	if name.Len() == 0 { return false }
+	var i: I64 = 0
+	for i < name.Len() {
+		if !IsValidHeaderNameByte(name.ByteAt(i)) { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun IsUnreservedUriByte(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_' || b == b'.' || b == b'~'
+}
+
+/// Percent-encodes `s` per RFC 3986 / AWS SigV4 using uppercase hex digits.
+pub fun UriEncode(s: String, encodeSlash: Bool) -> String {
+	let sb = StringBuilder.New()
+	let bytes = s.Bytes()
+	let hex = HEX_UPPER
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if IsUnreservedUriByte(b) || !encodeSlash && b == b'/' {
+			sb.AppendByte(b)
+		} else {
+			let v = b as I64
+			sb.AppendByte(b'%')
+			sb.AppendByte(hex[v >> 4 & 15])
+			sb.AppendByte(hex[v & 15])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Encodes `s` for `application/x-www-form-urlencoded` bodies using RFC 3986 rules.
+pub fun FormEncodeValue(s: String) -> String {
+	UriEncode(s, true)
+}
+
+/// Encodes sorted `key=value` pairs as `application/x-www-form-urlencoded`.
+pub fun EncodeSortedFormParams(params: List[struct(String, String)]) -> String {
+	let encoded: List[String] = []
+	var i: I64 = 0
+	for i < params.Len() {
+		let p = params[i]
+		encoded.Push(FormEncodeValue(p.0) + "=" + FormEncodeValue(p.1))
+		i += 1
+	}
+	encoded.Sort()
+	let sb = StringBuilder.New()
+	i = 0
+	for i < encoded.Len() {
+		if i > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append(encoded[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Computes the lowercase hex SHA-256 digest of a UTF-8 string.
+pub fun Sha256HexString(s: String) -> String {
+	let digest = crypto.Sha256String(s)
+	crypto.BytesToHex(digest)
+}
+
+/// Computes the lowercase hex SHA-256 digest of raw bytes.
+pub fun Sha256HexBytes(data: Slice[U8]) -> String {
+	let buf = List[U8].WithCapacity(data.Len())
+	if data.Len() > 0 {
+		buf.AppendSlice(data)
+	}
+	crypto.Sha256Hex(buf)
+}
+
+/// Validates credentials, region, numeric limits, and optional `endpointOverride`.
+///
+/// Never includes secret values in error messages.
+pub fun ValidateConfig(cfg: AwsConfig) -> Unit ! AwsError {
+	let region = cfg.region.Trim()
+	if region.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidRegion", "AWS region must not be empty"))
+	}
+	if HasControlChars(cfg.region) || cfg.region.Contains(" ") || cfg.region.Contains("/") || cfg.region.Contains(":") {
+		return .Err(AwsError.InvalidConfig("InvalidRegion", "AWS region contains invalid characters"))
+	}
+	if cfg.accessKeyId.Trim().Len() == 0 {
+		return .Err(AwsError.Auth("MissingCredentials", "AWS accessKeyId must not be empty", 0))
+	}
+	if HasControlChars(cfg.accessKeyId) {
+		return .Err(AwsError.Auth("InvalidCredentials", "AWS accessKeyId contains control characters", 0))
+	}
+	if cfg.secretAccessKey.Trim().Len() == 0 {
+		return .Err(AwsError.Auth("MissingCredentials", "AWS secretAccessKey must not be empty", 0))
+	}
+	if HasControlChars(cfg.secretAccessKey) {
+		return .Err(AwsError.Auth("InvalidCredentials", "AWS secretAccessKey contains control characters", 0))
+	}
+	if HasControlChars(cfg.sessionToken) {
+		return .Err(AwsError.Auth("InvalidCredentials", "AWS sessionToken contains control characters", 0))
+	}
+	if cfg.maxResponseBytes <= 0 {
+		return .Err(AwsError.InvalidConfig("InvalidLimit", "maxResponseBytes must be positive"))
+	}
+	if cfg.timeoutMs <= 0 {
+		return .Err(AwsError.InvalidConfig("InvalidTimeout", "timeoutMs must be positive"))
+	}
+	if cfg.endpointOverride.Len() > 0 {
+		match ParseEndpointOverride(cfg.endpointOverride) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e)
+		}
+	}
+	.Ok(.())
+}
+
+/// Validates and parses an `http://` or `https://` endpoint override URL.
+///
+/// Rejects control chars/CRLF, non-http(s) schemes, userinfo (`@`), fragments (`#`),
+/// query strings (`?`), empty hosts, and invalid ports.
+pub fun ParseEndpointOverride(raw: String) -> ParsedEndpoint ! AwsError {
+	if raw.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride must not be empty"))
+	}
+	if HasControlChars(raw) || raw.Contains(" ") || raw.Contains("\t") {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride contains invalid whitespace or control characters"))
+	}
+	if raw.Contains("#") || raw.Contains("?") {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride must not contain query or fragment"))
+	}
+	let lower = raw.ToAsciiLower()
+	var scheme = ""
+	var restStart: I64 = 0
+	var defaultPort: I64 = 80
+	if lower.StartsWith("http://") {
+		scheme = "http"
+		restStart = 7
+		defaultPort = 80
+	} else if lower.StartsWith("https://") {
+		scheme = "https"
+		restStart = 8
+		defaultPort = 443
+	} else {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride must use http:// or https:// scheme"))
+	}
+	let rest = String.FromBytes(raw.Bytes()[restStart..raw.Len()])
+	if rest.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride missing host"))
+	}
+	var slashIdx: I64 = -1
+	var i: I64 = 0
+	for i < rest.Len() {
+		if rest.ByteAt(i) == b'/' {
+			slashIdx = i
+			break
+		}
+		i += 1
+	}
+	let authority = if slashIdx >= 0 { String.FromBytes(rest.Bytes()[0..slashIdx]) } else { rest }
+	let rawPath = if slashIdx >= 0 { String.FromBytes(rest.Bytes()[slashIdx..rest.Len()]) } else { "" }
+	if authority.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride missing host"))
+	}
+	if authority.Contains("@") {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride must not contain userinfo"))
+	}
+	if authority.Contains("\\") {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride host contains invalid backslash"))
+	}
+	var host = authority
+	var port = defaultPort
+	if authority.StartsWith("[") {
+		let closeIdx = match authority.IndexOf("]") {
+			.Some(idx) => idx
+			.None => return .Err(AwsError.InvalidConfig("InvalidEndpoint", "invalid IPv6 literal in endpointOverride"))
+		}
+		if closeIdx <= 1 {
+			return .Err(AwsError.InvalidConfig("InvalidEndpoint", "invalid IPv6 literal in endpointOverride"))
+		}
+		host = String.FromBytes(authority.Bytes()[0..closeIdx + 1])
+		if closeIdx + 1 < authority.Len() {
+			if authority.ByteAt(closeIdx + 1) != b':' {
+				return .Err(AwsError.InvalidConfig("InvalidEndpoint", "invalid authority in endpointOverride"))
+			}
+			let portStr = String.FromBytes(authority.Bytes()[closeIdx + 2..authority.Len()])
+			let p = match ParseStrictPort(portStr) {
+				.Ok(v) => v
+				.Err(e) => return .Err(e)
+			}
+			port = p
+		}
+	} else {
+		match authority.IndexOf(":") {
+			.Some(colonIdx) => {
+				host = String.FromBytes(authority.Bytes()[0..colonIdx])
+				let portStr = String.FromBytes(authority.Bytes()[colonIdx + 1..authority.Len()])
+				let p = match ParseStrictPort(portStr) {
+					.Ok(v) => v
+					.Err(e) => return .Err(e)
+				}
+				port = p
+			}
+			.None => {}
+		}
+	}
+	if host.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "endpointOverride missing host"))
+	}
+	var basePath = rawPath
+	for basePath.Len() > 0 && basePath.EndsWith("/") {
+		basePath = String.FromBytes(basePath.Bytes()[0..basePath.Len() - 1])
+	}
+	let normAuth = authority.ToAsciiLower()
+	let baseUrl = scheme + "://" + normAuth + basePath
+	.Ok(ParsedEndpoint{
+		scheme: scheme
+		host: host.ToAsciiLower()
+		port: port
+		authority: normAuth
+		basePath: basePath
+		baseUrl: baseUrl
+	})
+}
+
+fun ParseStrictPort(s: String) -> I64 ! AwsError {
+	if s.Len() == 0 || s.Len() > 5 {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "invalid port in endpointOverride"))
+	}
+	var i: I64 = 0
+	for i < s.Len() {
+		if !IsAsciiDigit(s.ByteAt(i)) {
+			return .Err(AwsError.InvalidConfig("InvalidEndpoint", "port must contain only digits"))
+		}
+		i += 1
+	}
+	let v = match I64.Parse(s) {
+		.Some(n) => n
+		.None => return .Err(AwsError.InvalidConfig("InvalidEndpoint", "invalid port number"))
+	}
+	if v < 1 || v > 65535 {
+		return .Err(AwsError.InvalidConfig("InvalidEndpoint", "port out of range 1..65535"))
+	}
+	.Ok(v)
+}
+
+/// Validates AWS `X-Amz-Date` basic ISO-8601 UTC format (`YYYYMMDDTHHMMSSZ`).
+pub fun ValidateAmzDate(amzDate: String) -> Unit ! AwsError {
+	if amzDate.Len() != 16 {
+		return .Err(AwsError.InvalidConfig("InvalidAmzDate", "amzDate must match YYYYMMDDTHHMMSSZ"))
+	}
+	if HasControlChars(amzDate) {
+		return .Err(AwsError.InvalidConfig("InvalidAmzDate", "amzDate contains control characters"))
+	}
+	if amzDate.ByteAt(8) != b'T' || amzDate.ByteAt(15) != b'Z' {
+		return .Err(AwsError.InvalidConfig("InvalidAmzDate", "amzDate must match YYYYMMDDTHHMMSSZ"))
+	}
+	var i: I64 = 0
+	for i < 15 {
+		if i != 8 && !IsAsciiDigit(amzDate.ByteAt(i)) {
+			return .Err(AwsError.InvalidConfig("InvalidAmzDate", "amzDate contains non-digit timestamp character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}

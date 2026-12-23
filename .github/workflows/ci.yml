@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  LIN_VERSION: "0.20.2"
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="${LIN_VERSION}" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+          echo "LIN_HOME=$HOME/.lin" >> "$GITHUB_ENV"
+
+      - name: Install Lin toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Add-Content -Path $env:GITHUB_ENV -Value "LIN_HOME=$HOME\.lin"
+
+      - name: Pure-Lin & hygiene checks
+        if: runner.os == 'Linux'
+        run: |
+          if grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin|path\s*=)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github; then
+            echo "Hygiene check failed: forbidden path or local dependency reference"
+            exit 1
+          fi
+          if grep -rnE '(import\s+std\.ffi|import\s+core\.ffi|@Extern|@Link|\bunsafe\b|\bcurl\b|\bstty\b)' src --exclude='*_test.lin'; then
+            echo "Pure-Lin boundary check failed"
+            exit 1
+          fi
+
+      - name: Fetch dependencies
+        run: lin fetch .
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Static check
+        run: lin check --deny-warnings .
+
+      - name: Run tests
+        run: lin test --no-cache -v .
+
+      - name: Run race detector (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .

@@ -1,0 +1,13 @@
+//! Pure-Lin AWS core SDK: SigV4 signing and SQS, DynamoDB, and SES clients.
+//!
+//! Architecture follows Sans-IO separation:
+//! - `errors.lin` / `types.lin`: structured errors and exact public contracts.
+//! - `sigv4.lin`: pure cross-platform AWS Signature Version 4 canonicalizer and signer.
+//! - `sqs_codec.lin` / `dynamo_codec.lin` / `ses_codec.lin`: pure form/JSON/XML codecs.
+//! - `clients.lin`: thin `@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)` HTTP clients
+//!   built on `grove.http`.
+//!
+//! Pure-Lin package with no foreign bindings or raw-pointer code.
+
+/// Library semantic version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"

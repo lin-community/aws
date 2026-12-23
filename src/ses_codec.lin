@@ -1,0 +1,64 @@
+//! Pure Sans-IO codecs for AWS SES v1 Query/XML protocol (`SendEmail`).
+
+import xml
+
+/// Builds the `application/x-www-form-urlencoded` body for SES `SendEmail`.
+pub fun BuildSesSendEmailBody(email: SesEmail) -> String ! AwsError {
+	if email.source.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidSource", "SES source address must not be empty"))
+	}
+	if HasControlChars(email.source) {
+		return .Err(AwsError.InvalidConfig("InvalidSource", "SES source contains control characters"))
+	}
+	if email.toAddresses.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidRecipients", "SES toAddresses must contain at least one recipient"))
+	}
+	if email.subject.Trim().Len() == 0 || HasControlChars(email.subject) {
+		return .Err(AwsError.InvalidConfig("InvalidSubject", "SES subject must be non-empty without control characters"))
+	}
+	if email.textBody.Len() == 0 && email.htmlBody.Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidBody", "SES email requires textBody or htmlBody"))
+	}
+	let params: List[struct(String, String)] = [.("Action", "SendEmail"), .("Message.Subject.Charset", "UTF-8"), .("Message.Subject.Data", email.subject), .("Source", email.source), .("Version", "2010-12-01")]
+	var i: I64 = 0
+	for i < email.toAddresses.Len() {
+		let addr = email.toAddresses[i]
+		if addr.Trim().Len() == 0 || HasControlChars(addr) {
+			return .Err(AwsError.InvalidConfig("InvalidRecipients", "SES recipient contains invalid characters"))
+		}
+		params.Push(.("Destination.ToAddresses.member." + (i + 1).ToString(), addr))
+		i += 1
+	}
+	if email.textBody.Len() > 0 {
+		params.Push(.("Message.Body.Text.Charset", "UTF-8"))
+		params.Push(.("Message.Body.Text.Data", email.textBody))
+	}
+	if email.htmlBody.Len() > 0 {
+		params.Push(.("Message.Body.Html.Charset", "UTF-8"))
+		params.Push(.("Message.Body.Html.Data", email.htmlBody))
+	}
+	.Ok(EncodeSortedFormParams(params))
+}
+
+/// Parses an SES `SendEmailResponse` XML payload and returns the `MessageId`.
+pub fun ParseSesSendEmailResponse(body: String, maxBytes: I64) -> String ! AwsError {
+	let doc = match ParseAwsXml(body, maxBytes) {
+		.Ok(d) => d
+		.Err(e) => return .Err(e)
+	}
+	let root = doc.RootIndex()
+	let resultIdx = match doc.FindChild(root, "SendEmailResult") {
+		.Some(i) => i
+		.None => return .Err(AwsError.Parse("MissingSendEmailResult", "SES response missing SendEmailResult"))
+	}
+	match doc.FindChild(resultIdx, "MessageId") {
+		.Some(i) => {
+			let id = doc.TextContent(i).Trim()
+			if id.Len() == 0 {
+				return .Err(AwsError.Parse("EmptyMessageId", "SES MessageId is empty"))
+			}
+			.Ok(id)
+		}
+		.None => .Err(AwsError.Parse("MissingMessageId", "SES response missing MessageId"))
+	}
+}

@@ -1,0 +1,357 @@
+//! Pure Sans-IO AWS Signature Version 4 (SigV4) canonicalizer and signer.
+//!
+//! Works across all build targets (including `wasm32`/`js`) with zero IO and zero threads.
+
+import crypto
+import std.strings
+
+/// AWS SigV4 Trimall: trims outer ASCII whitespace and collapses internal runs to a single space.
+pub fun TrimAllHeaderValue(value: String) -> String {
+	let n = value.Len()
+	var start: I64 = 0
+	for start < n && (value.ByteAt(start) == b' ' || value.ByteAt(start) == b'\t') {
+		start += 1
+	}
+	var end = n
+	for end > start && (value.ByteAt(end - 1) == b' ' || value.ByteAt(end - 1) == b'\t') {
+		end -= 1
+	}
+	let sb = StringBuilder.New()
+	var inSpace = false
+	var i = start
+	for i < end {
+		let b = value.ByteAt(i)
+		if b == b' ' || b == b'\t' {
+			if !inSpace {
+				sb.AppendByte(b' ')
+				inSpace = true
+			}
+		} else {
+			sb.AppendByte(b)
+			inSpace = false
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Canonicalizes a URI path for SigV4 (defaults empty path to `/`, collapses duplicate slashes
+/// for non-S3 services, and percent-encodes unreserved-excluded bytes).
+pub fun CanonicalizePath(path: String, service: String) -> String {
+	if path.Len() == 0 { return "/" }
+	let raw = if path.StartsWith("/") { path } else { "/" + path }
+	if service.ToAsciiLower() == "s3" { return UriEncode(raw, false) }
+	let parts = raw.Split("/")
+	let stack: List[String] = []
+	var i: I64 = 0
+	for i < parts.Len() {
+		let seg = parts[i]
+		if seg.Len() == 0 || seg == "." {
+			i += 1
+			continue
+		}
+		if seg == ".." {
+			if stack.Len() > 0 {
+				_ = stack.Pop()
+			}
+		} else {
+			stack.Push(UriEncode(seg, true))
+		}
+		i += 1
+	}
+	if stack.Len() == 0 { return "/" }
+	let sb = StringBuilder.New()
+	i = 0
+	for i < stack.Len() {
+		sb.AppendByte(b'/')
+		sb.Append(stack[i])
+		i += 1
+	}
+	if raw.EndsWith("/") && sb.Len() > 1 {
+		sb.AppendByte(b'/')
+	}
+	sb.Build()
+}
+
+fun HexDecodePair(hi: U8, lo: U8) -> ?U8 {
+	let a = HexVal(hi)
+	let b = HexVal(lo)
+	if a < 0 || b < 0 { return .None }
+	.Some((a << 4 | b) as U8)
+}
+
+@NoGC
+fun HexVal(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' { return (b - b'0') as I64 }
+	if b >= b'a' && b <= b'f' { return (b - b'a') as I64 + 10 }
+	if b >= b'A' && b <= b'F' { return (b - b'A') as I64 + 10 }
+	-1
+}
+
+fun NormalizeQueryComponent(s: String) -> String {
+	// Decode valid %XX first so already-encoded unreserved/reserved chars don't double-encode.
+	let decoded = List[U8].WithCapacity(s.Len())
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b == b'%' && i + 2 < bytes.Len() {
+			match HexDecodePair(bytes[i + 1], bytes[i + 2]) {
+				.Some(v) => {
+					decoded.Push(v)
+					i += 3
+					continue
+				}
+				.None => {}
+			}
+		} else if b == b'+' {
+			decoded.Push(b' ')
+			i += 1
+			continue
+		}
+		decoded.Push(b)
+		i += 1
+	}
+	let sb = StringBuilder.New()
+	let hex = HEX_UPPER
+	i = 0
+	for i < decoded.Len() {
+		let b = decoded[i]
+		if IsUnreservedUriByte(b) {
+			sb.AppendByte(b)
+		} else {
+			let v = b as I64
+			sb.AppendByte(b'%')
+			sb.AppendByte(hex[v >> 4 & 15])
+			sb.AppendByte(hex[v & 15])
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Canonicalizes a query string by RFC 3986 encoding and sorting by `(encodedKey, encodedValue)`.
+pub fun CanonicalizeQuery(query: String) -> String {
+	let q = if query.StartsWith("?") { String.FromBytes(query.Bytes()[1..query.Len()]) } else { query }
+	if q.Len() == 0 { return "" }
+	let parts = q.Split("&")
+	let pairs: List[String] = []
+	var i: I64 = 0
+	for i < parts.Len() {
+		let part = parts[i]
+		if part.Len() == 0 {
+			i += 1
+			continue
+		}
+		match part.IndexOf("=") {
+			.None => {
+				pairs.Push(NormalizeQueryComponent(part) + "=")
+			}
+			.Some(eq) => {
+				let k = String.FromBytes(part.Bytes()[0..eq])
+				let v = String.FromBytes(part.Bytes()[eq + 1..part.Len()])
+				pairs.Push(NormalizeQueryComponent(k) + "=" + NormalizeQueryComponent(v))
+			}
+		}
+		i += 1
+	}
+	pairs.Sort()
+	let sb = StringBuilder.New()
+	i = 0
+	for i < pairs.Len() {
+		if i > 0 {
+			sb.AppendByte(b'&')
+		}
+		sb.Append(pairs[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Derives the binary SigV4 signing key (`kSigning`).
+pub fun DeriveSigningKey(secretAccessKey: String, dateStamp: String, region: String, service: String) -> List[U8] {
+	let kSecret = crypto.StringToBytes("AWS4" + secretAccessKey)
+	let kDate = crypto.HmacSha256(kSecret, crypto.StringToBytes(dateStamp))
+	let kRegion = crypto.HmacSha256(kDate, crypto.StringToBytes(region))
+	let kService = crypto.HmacSha256(kRegion, crypto.StringToBytes(service))
+	let kSigning = crypto.HmacSha256(kService, crypto.StringToBytes("aws4_request"))
+	crypto.Zeroize(kSecret)
+	crypto.Zeroize(kDate)
+	crypto.Zeroize(kRegion)
+	crypto.Zeroize(kService)
+	kSigning
+}
+
+fun ValidatePayloadHash(bodyHashHex: String) -> String ! AwsError {
+	if bodyHashHex.Len() == 0 { return .Ok(EMPTY_PAYLOAD_SHA256) }
+	if HasControlChars(bodyHashHex) {
+		return .Err(AwsError.InvalidConfig("InvalidPayloadHash", "bodyHashHex contains control characters"))
+	}
+	if bodyHashHex == "UNSIGNED-PAYLOAD" { return .Ok(bodyHashHex) }
+	if bodyHashHex.Len() != 64 {
+		return .Err(AwsError.InvalidConfig("InvalidPayloadHash", "bodyHashHex must be 64 hex chars or UNSIGNED-PAYLOAD"))
+	}
+	var i: I64 = 0
+	for i < bodyHashHex.Len() {
+		if !IsHexByte(bodyHashHex.ByteAt(i)) {
+			return .Err(AwsError.InvalidConfig("InvalidPayloadHash", "bodyHashHex contains non-hex character"))
+		}
+		i += 1
+	}
+	.Ok(bodyHashHex.ToAsciiLower())
+}
+
+/// Signs an AWS request using Signature Version 4 (pure Sans-IO).
+///
+/// Returns a new header map containing the canonicalized request headers plus
+/// `Authorization`, `X-Amz-Date`, `Host`, and (when present) `X-Amz-Security-Token`.
+/// Never leaks `secretAccessKey` or `sessionToken` in errors.
+pub fun SignRequestV4(cfg: AwsConfig, req: SigV4Request) -> Map[String, String] ! AwsError {
+	match ValidateConfig(cfg) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let method = req.method.Trim().ToAsciiUpper()
+	if method.Len() == 0 || !ValidateHeaderName(method) {
+		return .Err(AwsError.InvalidConfig("InvalidMethod", "HTTP method is empty or invalid"))
+	}
+	let service = req.service.Trim().ToAsciiLower()
+	if service.Len() == 0 || HasControlChars(service) || service.Contains(" ") || service.Contains("/") {
+		return .Err(AwsError.InvalidConfig("InvalidService", "AWS service name is empty or invalid"))
+	}
+	let region = if req.region.Trim().Len() > 0 { req.region } else { cfg.region }
+	if region.Trim().Len() == 0 || HasControlChars(region) || region.Contains(" ") || region.Contains("/") || region.Contains(":") {
+		return .Err(AwsError.InvalidConfig("InvalidRegion", "AWS region is empty or contains invalid characters"))
+	}
+	let host = req.host.Trim()
+	if host.Len() == 0 || HasControlChars(req.host) || host.Contains(" ") || host.Contains("\t") || host.Contains("/") || host.Contains("@") {
+		return .Err(AwsError.InvalidConfig("InvalidHost", "host is empty or contains invalid characters"))
+	}
+	if HasControlChars(req.path) {
+		return .Err(AwsError.InvalidConfig("InvalidPath", "request path contains control characters"))
+	}
+	if HasControlChars(req.query) {
+		return .Err(AwsError.InvalidConfig("InvalidQuery", "request query contains control characters"))
+	}
+	match ValidateAmzDate(req.amzDate) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let payloadHash = match ValidatePayloadHash(req.bodyHashHex) {
+		.Ok(h) => h
+		.Err(e) => return .Err(e)
+	}
+
+	let normHeaders: Map[String, String] = [:]
+	let outHeaders: Map[String, String] = [:]
+	let inKeys = req.headers.Keys()
+	var i: I64 = 0
+	for i < inKeys.Len() {
+		let origKey = inKeys[i]
+		let val = req.headers.GetOr(origKey, "")
+		if HasControlChars(origKey) || !ValidateHeaderName(origKey.Trim()) {
+			return .Err(AwsError.InvalidConfig("InvalidHeader", "header name contains invalid characters"))
+		}
+		if HasControlChars(val) {
+			return .Err(AwsError.InvalidConfig("InvalidHeader", "header value contains CRLF or control characters"))
+		}
+		let lk = origKey.Trim().ToAsciiLower()
+		let nv = TrimAllHeaderValue(val)
+		match normHeaders.Get(lk) {
+			.Some(existing) => normHeaders.Set(lk, existing + "," + nv)
+			.None => normHeaders.Set(lk, nv)
+		}
+		outHeaders.Set(origKey, val)
+		i += 1
+	}
+
+	if normHeaders.Get("host") == .None {
+		normHeaders.Set("host", host)
+		outHeaders.Set("Host", host)
+	}
+	if normHeaders.Get("x-amz-date") == .None {
+		normHeaders.Set("x-amz-date", req.amzDate)
+		outHeaders.Set("X-Amz-Date", req.amzDate)
+	}
+	if cfg.sessionToken.Len() > 0 && normHeaders.Get("x-amz-security-token") == .None {
+		let tok = TrimAllHeaderValue(cfg.sessionToken)
+		normHeaders.Set("x-amz-security-token", tok)
+		outHeaders.Set("X-Amz-Security-Token", cfg.sessionToken)
+	}
+
+	let sortedKeys = normHeaders.Keys()
+	sortedKeys.Sort()
+
+	let canonHeadersSb = StringBuilder.New()
+	let signedHeadersSb = StringBuilder.New()
+	i = 0
+	for i < sortedKeys.Len() {
+		let k = sortedKeys[i]
+		let v = normHeaders.GetOr(k, "")
+		canonHeadersSb.Append(k)
+		canonHeadersSb.AppendByte(b':')
+		canonHeadersSb.Append(v)
+		canonHeadersSb.AppendByte(b'\n')
+		if i > 0 {
+			signedHeadersSb.AppendByte(b';')
+		}
+		signedHeadersSb.Append(k)
+		i += 1
+	}
+	let canonicalHeaders = canonHeadersSb.Build()
+	let signedHeaders = signedHeadersSb.Build()
+	let canonicalUri = CanonicalizePath(req.path, service)
+	let canonicalQuery = CanonicalizeQuery(req.query)
+
+	let canonReq = method + "\n" + canonicalUri + "\n" + canonicalQuery + "\n" + canonicalHeaders + "\n" + signedHeaders + "\n" + payloadHash
+	let dateStamp = String.FromBytes(req.amzDate.Bytes()[0..8])
+	let scope = dateStamp + "/" + region + "/" + service + "/aws4_request"
+	let canonReqHash = Sha256HexString(canonReq)
+	let stringToSign = "AWS4-HMAC-SHA256\n" + req.amzDate + "\n" + scope + "\n" + canonReqHash
+
+	let kSigning = DeriveSigningKey(cfg.secretAccessKey, dateStamp, region, service)
+	let sigBytes = crypto.HmacSha256(kSigning, crypto.StringToBytes(stringToSign))
+	crypto.Zeroize(kSigning)
+	let signature = crypto.BytesToHex(sigBytes)
+
+	let authHeader = "AWS4-HMAC-SHA256 Credential=" + cfg.accessKeyId + "/" + scope + ", SignedHeaders=" + signedHeaders + ", Signature=" + signature
+	outHeaders.Set("Authorization", authHeader)
+	.Ok(outHeaders)
+}
+
+/// Formats a UTC date/time into AWS SigV4 basic ISO-8601 format (`YYYYMMDDTHHMMSSZ`).
+fun Append2Digits(sb: StringBuilder, v: I64) {
+	let c = if v < 0 {
+		0
+	} else if v > 99 {
+		99
+	} else {
+		v
+	}
+	sb.AppendByte((b'0' as I64 + c / 10) as U8)
+	sb.AppendByte((b'0' as I64 + c % 10) as U8)
+}
+
+/// Formats calendar components into `YYYYMMDDTHHMMSSZ`.
+pub fun FormatAmzDate(year: I64, month: I64, day: I64, hour: I64, minute: I64, second: I64) -> String {
+	let sb = StringBuilder.New()
+	let y = if year < 0 {
+		0
+	} else if year > 9999 {
+		9999
+	} else {
+		year
+	}
+	sb.AppendByte((b'0' as I64 + y / 1000 % 10) as U8)
+	sb.AppendByte((b'0' as I64 + y / 100 % 10) as U8)
+	sb.AppendByte((b'0' as I64 + y / 10 % 10) as U8)
+	sb.AppendByte((b'0' as I64 + y % 10) as U8)
+	Append2Digits(sb, month)
+	Append2Digits(sb, day)
+	sb.AppendByte(b'T')
+	Append2Digits(sb, hour)
+	Append2Digits(sb, minute)
+	Append2Digits(sb, second)
+	sb.AppendByte(b'Z')
+	sb.Build()
+}

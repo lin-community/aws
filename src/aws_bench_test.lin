@@ -1,0 +1,104 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchSignRequestV4(b: ^testing.Bench) {
+	let cfg = AwsConfig{
+		region: "us-east-1"
+		accessKeyId: "AKIDEXAMPLE"
+		secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+	}
+	let h0: Map[String, String] = [:]
+	h0.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	h0.Set("Host", "sqs.us-east-1.amazonaws.com")
+	h0.Set("X-Amz-Date", "20150830T123600Z")
+	let reqs: List[SigV4Request] = [SigV4Request{
+		method: "POST"
+		service: "sqs"
+		region: "us-east-1"
+		host: "sqs.us-east-1.amazonaws.com"
+		path: "/"
+		query: ""
+		headers: h0
+		bodyHashHex: "b6359072c78d70ebee1e81adcbab4f01bf2c23245fa365ef83fe8f1f955085e2"
+		amzDate: "20150830T123600Z"
+	}, SigV4Request{
+		method: "GET"
+		service: "service"
+		region: "us-east-1"
+		host: "example.amazonaws.com"
+		path: "/"
+		query: "Param2=value2&Param1=value1"
+		headers: h0
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123601Z"
+	}]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 2
+		idx.Set(0, idx[0] + 1)
+		let res = match SignRequestV4(cfg, reqs[pos]) {
+			.Ok(m) => m.GetOr("Authorization", "").Len()
+			.Err(e) => panic ("BenchSignRequestV4: " + e.ToString())
+		}
+		b.Keep(res)
+	})
+}
+
+@Bench
+fun BenchSqsEncodeSendBody(b: ^testing.Bench) {
+	let qUrl = "https://sqs.us-east-1.amazonaws.com/123456789012/orders-queue"
+	let payloads: List[String] = ["{\"orderId\":\"ord-2026-0001\",\"amount\":1999,\"currency\":\"USD\"}", "{\"orderId\":\"ord-2026-0002\",\"note\":\"hello & world = ok\"}"]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 2
+		idx.Set(0, idx[0] + 1)
+		let res = match EncodeSqsSendMessageBody(qUrl, payloads[pos], pos) {
+			.Ok(s) => s.Len()
+			.Err(e) => panic ("BenchSqsEncodeSendBody: " + e.ToString())
+		}
+		b.Keep(res)
+	})
+}
+
+@Bench
+fun BenchDynamoBuildGetItem(b: ^testing.Bench) {
+	let keys: List[String] = ["{\"pk\":{\"S\":\"USER#12345\"},\"sk\":{\"S\":\"PROFILE#MAIN\"}}", "{\"pk\":{\"S\":\"ORDER#98765\"},\"sk\":{\"S\":\"META#V2\"}}"]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 2
+		idx.Set(0, idx[0] + 1)
+		let res = match BuildDynamoGetItemJson("UsersTable", keys[pos], pos == 0) {
+			.Ok(s) => s.Len()
+			.Err(e) => panic ("BenchDynamoBuildGetItem: " + e.ToString())
+		}
+		b.Keep(res)
+	})
+}
+
+@Bench
+fun BenchSesBuildSendEmail(b: ^testing.Bench) {
+	let emails: List[SesEmail] = [SesEmail{
+		source: "noreply@example.com"
+		toAddresses: ["alice@example.com", "bob@example.com"]
+		subject: "Order Confirmation #2026-0001"
+		textBody: "Thank you for your order. Dispatch is scheduled within 24 hours."
+		htmlBody: "<p>Thank you for your order. Dispatch is scheduled within 24 hours.</p>"
+	}, SesEmail{
+		source: "alerts@example.com"
+		toAddresses: ["ops@example.com"]
+		subject: "Service Status: Green"
+		textBody: "All health checks passed with zero errors."
+	}]
+	let idx: List[I64] = [0]
+	b.Iter(() => {
+		let pos = idx[0] % 2
+		idx.Set(0, idx[0] + 1)
+		let res = match BuildSesSendEmailBody(emails[pos]) {
+			.Ok(s) => s.Len()
+			.Err(e) => panic ("BenchSesBuildSendEmail: " + e.ToString())
+		}
+		b.Keep(res)
+	})
+}

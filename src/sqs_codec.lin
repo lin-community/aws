@@ -1,0 +1,177 @@
+//! Pure Sans-IO codecs for AWS SQS Query/XML protocol and shared AWS XML error parsing.
+
+import xml
+
+/// Default XML nesting depth cap for AWS service responses.
+const AWS_XML_MAX_DEPTH: I64 = 64
+/// Default XML attribute cap per element for AWS service responses.
+const AWS_XML_MAX_ATTRS: I64 = 64
+
+/// Builds the `application/x-www-form-urlencoded` body for SQS `SendMessage`.
+pub fun EncodeSqsSendMessageBody(queueUrl: String, messageBody: String, delaySeconds: I64) -> String ! AwsError {
+	if queueUrl.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidQueueUrl", "SQS queueUrl must not be empty"))
+	}
+	if HasControlChars(queueUrl) {
+		return .Err(AwsError.InvalidConfig("InvalidQueueUrl", "SQS queueUrl contains control characters"))
+	}
+	if delaySeconds < 0 || delaySeconds > 900 {
+		return .Err(AwsError.InvalidConfig("InvalidDelaySeconds", "delaySeconds must be in 0..900"))
+	}
+	let params: List[struct(String, String)] = [.("Action", "SendMessage"), .("MessageBody", messageBody), .("QueueUrl", queueUrl), .("Version", "2012-11-05")]
+	if delaySeconds > 0 {
+		params.Push(.("DelaySeconds", delaySeconds.ToString()))
+	}
+	.Ok(EncodeSortedFormParams(params))
+}
+
+/// Builds the `application/x-www-form-urlencoded` body for SQS `ReceiveMessage`.
+pub fun EncodeSqsReceiveMessagesBody(queueUrl: String, maxMessages: I64, waitTimeSeconds: I64) -> String ! AwsError {
+	if queueUrl.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidQueueUrl", "SQS queueUrl must not be empty"))
+	}
+	if HasControlChars(queueUrl) {
+		return .Err(AwsError.InvalidConfig("InvalidQueueUrl", "SQS queueUrl contains control characters"))
+	}
+	if maxMessages < 1 || maxMessages > 10 {
+		return .Err(AwsError.InvalidConfig("InvalidMaxMessages", "maxMessages must be in 1..10"))
+	}
+	if waitTimeSeconds < 0 || waitTimeSeconds > 20 {
+		return .Err(AwsError.InvalidConfig("InvalidWaitTime", "waitTimeSeconds must be in 0..20"))
+	}
+	let params: List[struct(String, String)] = [.("Action", "ReceiveMessage"), .("MaxNumberOfMessages", maxMessages.ToString()), .("QueueUrl", queueUrl), .("Version", "2012-11-05"), .("WaitTimeSeconds", waitTimeSeconds.ToString())]
+	.Ok(EncodeSortedFormParams(params))
+}
+
+/// Builds the `application/x-www-form-urlencoded` body for SQS `DeleteMessage`.
+pub fun EncodeSqsDeleteMessageBody(queueUrl: String, receiptHandle: String) -> String ! AwsError {
+	if queueUrl.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidQueueUrl", "SQS queueUrl must not be empty"))
+	}
+	if receiptHandle.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidReceiptHandle", "SQS receiptHandle must not be empty"))
+	}
+	if HasControlChars(queueUrl) || HasControlChars(receiptHandle) {
+		return .Err(AwsError.InvalidConfig("InvalidInput", "SQS parameters contain control characters"))
+	}
+	let params: List[struct(String, String)] = [.("Action", "DeleteMessage"), .("QueueUrl", queueUrl), .("ReceiptHandle", receiptHandle), .("Version", "2012-11-05")]
+	.Ok(EncodeSortedFormParams(params))
+}
+
+/// Parses an AWS XML document with strict size/depth/attribute budgets (DTD/XXE blocked by `xml`).
+pub fun ParseAwsXml(body: String, maxBytes: I64) -> xml.XmlDoc ! AwsError {
+	if maxBytes <= 0 {
+		return .Err(AwsError.InvalidConfig("InvalidLimit", "maxBytes must be positive"))
+	}
+	if body.Len() > maxBytes {
+		return .Err(AwsError.LimitExceeded("ResponseTooLarge", "XML response exceeds maxResponseBytes"))
+	}
+	let limits = xml.XmlLimits.New(AWS_XML_MAX_DEPTH, AWS_XML_MAX_ATTRS, maxBytes)
+	match xml.ParseWith(body, limits) {
+		.Ok(doc) => .Ok(doc)
+		.Err(e) => {
+			if e.kind == .LimitExceeded {
+				return .Err(AwsError.LimitExceeded("XmlLimitExceeded", e.ToString()))
+			}
+			.Err(AwsError.Parse("InvalidXml", e.ToString()))
+		}
+	}
+}
+
+/// Parses a standard AWS Query `<ErrorResponse>` XML payload into `AwsError`.
+pub fun ParseAwsXmlError(body: String, statusCode: I64, maxBytes: I64) -> AwsError {
+	let doc = match ParseAwsXml(body, maxBytes) {
+		.Ok(d) => d
+		.Err(e) => {
+			if e.kind == .LimitExceeded { return e }
+			return AwsError.Service("HttpError", "AWS service returned HTTP " + statusCode.ToString(), statusCode)
+		}
+	}
+	let root = doc.RootIndex()
+	if root == xml.NO_NODE {
+		return AwsError.Service("HttpError", "empty AWS XML error response", statusCode)
+	}
+	let errIdx = match doc.FindChild(root, "Error") {
+		.Some(idx) => idx
+		.None => root
+	}
+	let code = match doc.FindChild(errIdx, "Code") {
+		.Some(c) => doc.TextContent(c).Trim()
+		.None => "ServiceError"
+	}
+	let msg = match doc.FindChild(errIdx, "Message") {
+		.Some(m) => doc.TextContent(m).Trim()
+		.None => "AWS service error"
+	}
+	let kind = if statusCode == 401 || statusCode == 403 || IsAuthErrorCode(code) { AwsErrorKind.Auth } else { AwsErrorKind.Service }
+	AwsError.New(kind, code, msg, statusCode)
+}
+
+fun IsAuthErrorCode(code: String) -> Bool {
+	code == "InvalidClientTokenId" || code == "SignatureDoesNotMatch" || code == "AccessDenied" || code == "AccessDeniedException" || code == "UnrecognizedClientException" || code == "ExpiredToken" || code == "InvalidSignatureException"
+}
+
+/// Parses an SQS `SendMessageResponse` XML payload.
+pub fun ParseSqsSendResponse(body: String, maxBytes: I64) -> SqsSendResult ! AwsError {
+	let doc = match ParseAwsXml(body, maxBytes) {
+		.Ok(d) => d
+		.Err(e) => return .Err(e)
+	}
+	let root = doc.RootIndex()
+	let resultIdx = match doc.FindChild(root, "SendMessageResult") {
+		.Some(i) => i
+		.None => return .Err(AwsError.Parse("MissingSendMessageResult", "SQS response missing SendMessageResult"))
+	}
+	let msgId = match doc.FindChild(resultIdx, "MessageId") {
+		.Some(i) => doc.TextContent(i).Trim()
+		.None => return .Err(AwsError.Parse("MissingMessageId", "SQS response missing MessageId"))
+	}
+	let md5 = match doc.FindChild(resultIdx, "MD5OfMessageBody") {
+		.Some(i) => doc.TextContent(i).Trim()
+		.None => ""
+	}
+	.Ok(SqsSendResult{ messageId: msgId; md5OfBody: md5 })
+}
+
+/// Parses an SQS `ReceiveMessageResponse` XML payload.
+pub fun ParseSqsReceiveResponse(body: String, maxBytes: I64) -> List[SqsMessage] ! AwsError {
+	let doc = match ParseAwsXml(body, maxBytes) {
+		.Ok(d) => d
+		.Err(e) => return .Err(e)
+	}
+	let root = doc.RootIndex()
+	let resultIdx = match doc.FindChild(root, "ReceiveMessageResult") {
+		.Some(i) => i
+		.None => return .Err(AwsError.Parse("MissingReceiveMessageResult", "SQS response missing ReceiveMessageResult"))
+	}
+	let msgNodes = doc.FindChildren(resultIdx, "Message")
+	let out: List[SqsMessage] = []
+	var i: I64 = 0
+	for i < msgNodes.Len() {
+		let mIdx = msgNodes[i]
+		let msgId = match doc.FindChild(mIdx, "MessageId") {
+			.Some(c) => doc.TextContent(c)
+			.None => ""
+		}
+		let receipt = match doc.FindChild(mIdx, "ReceiptHandle") {
+			.Some(c) => doc.TextContent(c)
+			.None => ""
+		}
+		let msgBody = match doc.FindChild(mIdx, "Body") {
+			.Some(c) => doc.TextContent(c)
+			.None => ""
+		}
+		let md5 = match doc.FindChild(mIdx, "MD5OfBody") {
+			.Some(c) => doc.TextContent(c)
+			.None => ""
+		}
+		out.Push(SqsMessage{
+			messageId: msgId
+			receiptHandle: receipt
+			body: msgBody
+			md5OfBody: md5
+		})
+		i += 1
+	}
+	.Ok(out)
+}

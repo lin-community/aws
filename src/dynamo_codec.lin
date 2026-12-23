@@ -1,0 +1,222 @@
+//! Pure Sans-IO codecs for AWS DynamoDB JSON wire protocol (`application/x-amz-json-1.0`).
+
+import std.json
+
+fun ValidateTableName(tableName: String) -> Unit ! AwsError {
+	if tableName.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidTableName", "DynamoDB tableName must not be empty"))
+	}
+	if HasControlChars(tableName) {
+		return .Err(AwsError.InvalidConfig("InvalidTableName", "DynamoDB tableName contains control characters"))
+	}
+	.Ok(.())
+}
+
+fun ValidateJsonObjectText(label: String, text: String) -> json.JsonValue ! AwsError {
+	let parsed = match json.JsonValue.Parse(text) {
+		.Ok(v) => v
+		.Err(e) => return .Err(AwsError.Parse("InvalidJson", label + " is not valid JSON: " + e.ToString()))
+	}
+	match parsed {
+		.Obj(_) => .Ok(parsed)
+		_ => .Err(AwsError.InvalidConfig("InvalidJson", label + " must be a JSON object"))
+	}
+}
+
+/// Builds the JSON payload for DynamoDB `PutItem`.
+pub fun BuildDynamoPutItemJson(tableName: String, itemJson: String) -> String ! AwsError {
+	match ValidateTableName(tableName) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let itemVal = match ValidateJsonObjectText("itemJson", itemJson) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let obj: Map[String, json.JsonValue] = [:]
+	obj.Set("TableName", json.JsonValue.Str(tableName))
+	obj.Set("Item", itemVal)
+	.Ok(json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true }))
+}
+
+/// Builds the JSON payload for DynamoDB `GetItem`.
+pub fun BuildDynamoGetItemJson(tableName: String, keyJson: String, consistentRead: Bool) -> String ! AwsError {
+	match ValidateTableName(tableName) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let keyVal = match ValidateJsonObjectText("keyJson", keyJson) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let obj: Map[String, json.JsonValue] = [:]
+	obj.Set("TableName", json.JsonValue.Str(tableName))
+	obj.Set("Key", keyVal)
+	if consistentRead {
+		obj.Set("ConsistentRead", json.JsonValue.Bool(true))
+	}
+	.Ok(json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true }))
+}
+
+/// Builds the JSON payload for DynamoDB `DeleteItem`.
+pub fun BuildDynamoDeleteItemJson(tableName: String, keyJson: String) -> String ! AwsError {
+	match ValidateTableName(tableName) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let keyVal = match ValidateJsonObjectText("keyJson", keyJson) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let obj: Map[String, json.JsonValue] = [:]
+	obj.Set("TableName", json.JsonValue.Str(tableName))
+	obj.Set("Key", keyVal)
+	.Ok(json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true }))
+}
+
+/// Builds the JSON payload for DynamoDB `Query`.
+pub fun BuildDynamoQueryJson(tableName: String, keyConditionExpr: String, exprAttrValuesJson: String, limit: I64) -> String ! AwsError {
+	match ValidateTableName(tableName) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	if keyConditionExpr.Trim().Len() == 0 {
+		return .Err(AwsError.InvalidConfig("InvalidQuery", "keyConditionExpr must not be empty"))
+	}
+	if limit < 0 {
+		return .Err(AwsError.InvalidConfig("InvalidLimit", "DynamoDB query limit must be >= 0"))
+	}
+	let obj: Map[String, json.JsonValue] = [:]
+	obj.Set("TableName", json.JsonValue.Str(tableName))
+	obj.Set("KeyConditionExpression", json.JsonValue.Str(keyConditionExpr))
+	if exprAttrValuesJson.Trim().Len() > 0 {
+		let vals = match ValidateJsonObjectText("exprAttrValuesJson", exprAttrValuesJson) {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		obj.Set("ExpressionAttributeValues", vals)
+	}
+	if limit > 0 {
+		obj.Set("Limit", json.JsonValue.Int(limit))
+	}
+	.Ok(json.JsonValue.Obj(obj).StringifyWith(json.StringifyOptions{ sortKeys: true }))
+}
+
+/// Parses a DynamoDB JSON error body (`{"__type": "...", "message": "..."}`).
+pub fun ParseDynamoError(body: String, statusCode: I64, maxBytes: I64) -> AwsError {
+	if maxBytes > 0 && body.Len() > maxBytes {
+		return AwsError.LimitExceeded("ResponseTooLarge", "DynamoDB error response exceeds maxResponseBytes")
+	}
+	let parsed = match json.JsonValue.Parse(body) {
+		.Ok(v) => v
+		.Err(_) => return AwsError.Service("DynamoError", "DynamoDB returned HTTP " + statusCode.ToString(), statusCode)
+	}
+	let obj = match parsed {
+		.Obj(m) => m
+		_ => return AwsError.Service("DynamoError", "DynamoDB returned non-object error payload", statusCode)
+	}
+	let rawType = match obj.Get("__type") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => "DynamoError"
+		}
+		.None => "DynamoError"
+	}
+	let code = match rawType.IndexOf("#") {
+		.Some(hashIdx) => if hashIdx + 1 < rawType.Len() { String.FromBytes(rawType.Bytes()[hashIdx + 1..rawType.Len()]) } else { rawType }
+		.None => rawType
+	}
+	let msg = match obj.Get("message") {
+		.Some(v) => match v {
+			.Str(s) => s
+			_ => "DynamoDB service error"
+		}
+		.None => match obj.Get("Message") {
+			.Some(v2) => match v2 {
+				.Str(s2) => s2
+				_ => "DynamoDB service error"
+			}
+			.None => "DynamoDB service error"
+		}
+	}
+	let kind = if statusCode == 401 || statusCode == 403 || IsAuthErrorCode(code) { AwsErrorKind.Auth } else { AwsErrorKind.Service }
+	AwsError.New(kind, code, msg, statusCode)
+}
+
+/// Parses a DynamoDB `GetItem` response, returning `.None` when `"Item"` is absent.
+pub fun ParseDynamoGetItemResponse(body: String, maxBytes: I64) -> ?String ! AwsError {
+	if maxBytes <= 0 {
+		return .Err(AwsError.InvalidConfig("InvalidLimit", "maxBytes must be positive"))
+	}
+	if body.Len() > maxBytes {
+		return .Err(AwsError.LimitExceeded("ResponseTooLarge", "DynamoDB response exceeds maxResponseBytes"))
+	}
+	let parsed = match json.JsonValue.Parse(body) {
+		.Ok(v) => v
+		.Err(e) => return .Err(AwsError.Parse("InvalidJson", "invalid DynamoDB GetItem JSON: " + e.ToString()))
+	}
+	let obj = match parsed {
+		.Obj(m) => m
+		_ => return .Err(AwsError.Parse("InvalidJson", "DynamoDB GetItem response must be a JSON object"))
+	}
+	match obj.Get("Item") {
+		.Some(item) => .Ok(.Some(item.StringifyWith(json.StringifyOptions{ sortKeys: true })))
+		.None => .Ok(.None)
+	}
+}
+
+/// Parses a DynamoDB `Query` response.
+pub fun ParseDynamoQueryResponse(body: String, maxBytes: I64) -> DynamoQueryResult ! AwsError {
+	if maxBytes <= 0 {
+		return .Err(AwsError.InvalidConfig("InvalidLimit", "maxBytes must be positive"))
+	}
+	if body.Len() > maxBytes {
+		return .Err(AwsError.LimitExceeded("ResponseTooLarge", "DynamoDB response exceeds maxResponseBytes"))
+	}
+	let parsed = match json.JsonValue.Parse(body) {
+		.Ok(v) => v
+		.Err(e) => return .Err(AwsError.Parse("InvalidJson", "invalid DynamoDB Query JSON: " + e.ToString()))
+	}
+	let obj = match parsed {
+		.Obj(m) => m
+		_ => return .Err(AwsError.Parse("InvalidJson", "DynamoDB Query response must be a JSON object"))
+	}
+	let items: List[String] = []
+	match obj.Get("Items") {
+		.Some(v) => match v {
+			.Arr(arr) => {
+				var i: I64 = 0
+				for i < arr.Len() {
+					items.Push(arr[i].StringifyWith(json.StringifyOptions{ sortKeys: true }))
+					i += 1
+				}
+			}
+			_ => return .Err(AwsError.Parse("InvalidJson", "DynamoDB Query Items must be an array"))
+		}
+		.None => {}
+	}
+	let count = match obj.Get("Count") {
+		.Some(v) => match v {
+			.Int(n) => n
+			_ => items.Len()
+		}
+		.None => items.Len()
+	}
+	let scannedCount = match obj.Get("ScannedCount") {
+		.Some(v) => match v {
+			.Int(n) => n
+			_ => count
+		}
+		.None => count
+	}
+	let lastKey = match obj.Get("LastEvaluatedKey") {
+		.Some(v) => v.StringifyWith(json.StringifyOptions{ sortKeys: true })
+		.None => ""
+	}
+	.Ok(DynamoQueryResult{
+		items: items
+		count: count
+		scannedCount: scannedCount
+		lastEvaluatedKeyJson: lastKey
+	})
+}

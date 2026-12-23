@@ -1,0 +1,232 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+@Test
+fun TestSqsCodecsAndXmlErrors(t: ^testing.Test) {
+	let sendBody = match EncodeSqsSendMessageBody("https://sqs.us-east-1.amazonaws.com/123/q", "hello world & more=1", 5) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("EncodeSqsSendMessageBody failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sendBody.Contains("Action=SendMessage"))
+	t.Assert(sendBody.Contains("DelaySeconds=5"))
+	t.Assert(sendBody.Contains("MessageBody=hello%20world%20%26%20more%3D1"))
+
+	let sendXml = "<SendMessageResponse><SendMessageResult><MessageId>msg-001</MessageId><MD5OfMessageBody>abc123</MD5OfMessageBody></SendMessageResult></SendMessageResponse>"
+	let sendRes = match ParseSqsSendResponse(sendXml, 4096) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("ParseSqsSendResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sendRes.messageId, "msg-001")
+	t.Equal(sendRes.md5OfBody, "abc123")
+
+	let recvXml = "<ReceiveMessageResponse><ReceiveMessageResult><Message><MessageId>m1</MessageId><ReceiptHandle>rh-1</ReceiptHandle><MD5OfBody>md1</MD5OfBody><Body>hello &amp; bye</Body></Message><Message><MessageId>m2</MessageId><ReceiptHandle>rh-2</ReceiptHandle><MD5OfBody>md2</MD5OfBody><Body>second</Body></Message></ReceiveMessageResult></ReceiveMessageResponse>"
+	let msgs = match ParseSqsReceiveResponse(recvXml, 4096) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("ParseSqsReceiveResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(msgs.Len(), 2)
+	t.Equal(msgs[0].messageId, "m1")
+	t.Equal(msgs[0].receiptHandle, "rh-1")
+	t.Equal(msgs[0].body, "hello & bye")
+	t.Equal(msgs[1].messageId, "m2")
+	t.Equal(msgs[1].body, "second")
+
+	// XML Error parsing (service vs auth).
+	let errXml = "<ErrorResponse><Error><Type>Sender</Type><Code>AWS.SimpleQueueService.NonExistentQueue</Code><Message>The specified queue does not exist.</Message></Error></ErrorResponse>"
+	let svcErr = ParseAwsXmlError(errXml, 400, 4096)
+	t.Equal(svcErr.kind.ToString(), "Service")
+	t.Equal(svcErr.code, "AWS.SimpleQueueService.NonExistentQueue")
+	t.Equal(svcErr.statusCode, 400)
+
+	let authXml = "<ErrorResponse><Error><Code>SignatureDoesNotMatch</Code><Message>Bad sig</Message></Error></ErrorResponse>"
+	let authErr = ParseAwsXmlError(authXml, 403, 4096)
+	t.Equal(authErr.kind.ToString(), "Auth")
+	t.Equal(authErr.code, "SignatureDoesNotMatch")
+
+	// Oversized XML triggers LimitExceeded (limit vs limit+1).
+	match ParseSqsSendResponse(sendXml, sendXml.Len()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("exact limit must pass: " + e.ToString())
+	}
+	match ParseSqsSendResponse(sendXml, sendXml.Len() - 1) {
+		.Ok(_) => t.Fail("limit-1 must fail with LimitExceeded")
+		.Err(e) => t.Equal(e.kind.ToString(), "LimitExceeded")
+	}
+
+	// DTD/XXE rejected cleanly by xml parser.
+	let xxe = "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><SendMessageResponse><SendMessageResult><MessageId>&xxe;</MessageId></SendMessageResult></SendMessageResponse>"
+	match ParseSqsSendResponse(xxe, 4096) {
+		.Ok(_) => t.Fail("XXE payload must be rejected")
+		.Err(e) => t.Equal(e.kind.ToString(), "Parse")
+	}
+
+	// Invalid SQS params rejected.
+	match EncodeSqsReceiveMessagesBody("https://q", 11, 0) {
+		.Ok(_) => t.Fail("maxMessages > 10 must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+	match EncodeSqsDeleteMessageBody("https://q", "rh\r\nInject: 1") {
+		.Ok(_) => t.Fail("CRLF receiptHandle must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+}
+
+@Test
+fun TestDynamoAndSesCodecs(t: ^testing.Test) {
+	let put = match BuildDynamoPutItemJson("Users", "{\"pk\":{\"S\":\"u1\"},\"name\":{\"S\":\"Lin\"}}") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("BuildDynamoPutItemJson failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(put.Contains("\"TableName\":\"Users\""))
+	t.Assert(put.Contains("\"pk\":{\"S\":\"u1\"}"))
+
+	let getRes = match ParseDynamoGetItemResponse("{\"Item\":{\"pk\":{\"S\":\"u1\"}}}", 4096) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseDynamoGetItemResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(getRes ?? "", "{\"pk\":{\"S\":\"u1\"}}")
+
+	let missRes = match ParseDynamoGetItemResponse("{}", 4096) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("empty GetItem failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(missRes == .None)
+
+	let qRes = match ParseDynamoQueryResponse("{\"Items\":[{\"pk\":{\"S\":\"u1\"}},{\"pk\":{\"S\":\"u2\"}}],\"Count\":2,\"ScannedCount\":3,\"LastEvaluatedKey\":{\"pk\":{\"S\":\"u2\"}}}", 4096) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("ParseDynamoQueryResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(qRes.items.Len(), 2)
+	t.Equal(qRes.count, 2)
+	t.Equal(qRes.scannedCount, 3)
+	t.Equal(qRes.lastEvaluatedKeyJson, "{\"pk\":{\"S\":\"u2\"}}")
+
+	let dErr = ParseDynamoError("{\"__type\":\"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException\",\"message\":\"Requested resource not found\"}", 400, 4096)
+	t.Equal(dErr.kind.ToString(), "Service")
+	t.Equal(dErr.code, "ResourceNotFoundException")
+
+	let dAuth = ParseDynamoError("{\"__type\":\"com.amazon.coral.service#UnrecognizedClientException\",\"message\":\"bad token\"}", 400, 4096)
+	t.Equal(dAuth.kind.ToString(), "Auth")
+
+	match BuildDynamoPutItemJson("Users", "[1,2,3]") {
+		.Ok(_) => t.Fail("non-object itemJson must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+
+	// SES codec tests.
+	let sesBody = match BuildSesSendEmailBody(SesEmail{
+		source: "sender@example.com"
+		toAddresses: ["a@example.com", "b@example.com"]
+		subject: "Hello Lin"
+		textBody: "Plain body"
+		htmlBody: "<p>HTML</p>"
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("BuildSesSendEmailBody failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(sesBody.Contains("Action=SendEmail"))
+	t.Assert(sesBody.Contains("Destination.ToAddresses.member.1=a%40example.com"))
+	t.Assert(sesBody.Contains("Destination.ToAddresses.member.2=b%40example.com"))
+	t.Assert(sesBody.Contains("Message.Body.Html.Data=%3Cp%3EHTML%3C%2Fp%3E"))
+
+	let sesXml = "<SendEmailResponse><SendEmailResult><MessageId>000001-ses-id</MessageId></SendEmailResult></SendEmailResponse>"
+	let msgId = match ParseSesSendEmailResponse(sesXml, 4096) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("ParseSesSendEmailResponse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(msgId, "000001-ses-id")
+
+	// Reject CRLF in SES subject.
+	match BuildSesSendEmailBody(SesEmail{
+		source: "s@example.com"
+		toAddresses: ["r@example.com"]
+		subject: "Hi\r\nBcc: evil@example.com"
+		textBody: "body"
+	}) {
+		.Ok(_) => t.Fail("CRLF in SES subject must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+}
+
+@Test
+fun TestStressSigV4AndCodecs(t: ^testing.Test) {
+	// High-iteration pure stress verifying determinism and zero drift over 1,000 signings.
+	let cfg = AwsConfig{
+		region: "us-west-2"
+		accessKeyId: "AKIDSTRESS"
+		secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYSTRESSKEY1"
+	}
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	let first = match SignRequestV4(cfg, SigV4Request{
+		method: "POST"
+		service: "sqs"
+		region: "us-west-2"
+		host: "sqs.us-west-2.amazonaws.com"
+		path: "/"
+		query: ""
+		headers: hdrs
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20261224T000000Z"
+	}) {
+		.Ok(m) => m.GetOr("Authorization", "")
+		.Err(e) => {
+			t.Fail("initial stress sign failed: " + e.ToString())
+			return
+		}
+	}
+	var i: I64 = 0
+	for i < 1000 {
+		let cur = match SignRequestV4(cfg, SigV4Request{
+			method: "POST"
+			service: "sqs"
+			region: "us-west-2"
+			host: "sqs.us-west-2.amazonaws.com"
+			path: "/"
+			query: ""
+			headers: hdrs
+			bodyHashHex: EMPTY_PAYLOAD_SHA256
+			amzDate: "20261224T000000Z"
+		}) {
+			.Ok(m) => m.GetOr("Authorization", "")
+			.Err(e) => {
+				t.Fail("stress sign failed: " + e.ToString())
+				return
+			}
+		}
+		if cur != first {
+			t.Fail("non-deterministic SigV4 output at iter " + i.ToString())
+			return
+		}
+		i += 1
+	}
+}

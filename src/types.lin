@@ -1,0 +1,61 @@
+//! Public data types for AWS configuration, SigV4 requests, and SQS/DynamoDB/SES models.
+
+/// Default maximum HTTP response size (16 MiB).
+pub const DEFAULT_MAX_RESPONSE_BYTES: I64 = 16777216
+/// Default HTTP connect/read/write timeout in milliseconds (15s).
+pub const DEFAULT_TIMEOUT_MS: I64 = 15000
+
+/// Configuration shared by `SignRequestV4` and all AWS service clients.
+pub struct AwsConfig {
+	pub region: String
+	pub accessKeyId: String
+	pub secretAccessKey: String
+	pub sessionToken: String = ""
+	pub endpointOverride: String = ""
+	pub maxResponseBytes: I64 = 16777216
+	pub timeoutMs: I64 = 15000
+}
+
+/// Canonical inputs for pure Sans-IO AWS Signature Version 4 signing.
+pub struct SigV4Request {
+	pub method: String
+	pub service: String
+	pub region: String
+	pub host: String
+	pub path: String
+	pub query: String
+	pub headers: Map[String, String]
+	pub bodyHashHex: String
+	pub amzDate: String
+}
+
+/// A message returned by `SqsClient.ReceiveMessages`.
+pub struct SqsMessage {
+	pub messageId: String
+	pub receiptHandle: String
+	pub body: String
+	pub md5OfBody: String
+}
+
+/// Response metadata returned by `SqsClient.SendMessage`.
+pub struct SqsSendResult {
+	pub messageId: String
+	pub md5OfBody: String
+}
+
+/// Query response returned by `DynamoClient.Query`.
+pub struct DynamoQueryResult {
+	pub items: List[String]
+	pub count: I64
+	pub scannedCount: I64
+	pub lastEvaluatedKeyJson: String
+}
+
+/// Parameters for `SesClient.SendEmail`.
+pub struct SesEmail {
+	pub source: String
+	pub toAddresses: List[String]
+	pub subject: String
+	pub textBody: String = ""
+	pub htmlBody: String = ""
+}

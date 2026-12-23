@@ -1,0 +1,285 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.strings
+import std.testing
+
+fun TestConfig() -> AwsConfig {
+	AwsConfig{
+		region: "us-east-1"
+		accessKeyId: "AKIDEXAMPLE"
+		secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
+	}
+}
+
+@Test
+fun TestSigV4OfficialGetVanilla(t: ^testing.Test) {
+	let cfg = TestConfig()
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Host", "example.amazonaws.com")
+	hdrs.Set("X-Amz-Date", "20150830T123600Z")
+	let req = SigV4Request{
+		method: "GET"
+		service: "service"
+		region: "us-east-1"
+		host: "example.amazonaws.com"
+		path: "/"
+		query: ""
+		headers: hdrs
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123600Z"
+	}
+	let signed = match SignRequestV4(cfg, req) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("SignRequestV4 failed: " + e.ToString())
+			return
+		}
+	}
+	let expected = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+	t.Equal(signed.GetOr("Authorization", ""), expected)
+	t.Equal(signed.GetOr("X-Amz-Date", ""), "20150830T123600Z")
+	t.Equal(signed.GetOr("Host", ""), "example.amazonaws.com")
+}
+
+@Test
+fun TestSigV4OfficialQueryOrderAndHeaderTrim(t: ^testing.Test) {
+	let cfg = TestConfig()
+	// 1. Official get-vanilla-query-order-key-case (unsorted input must produce sorted signature)
+	let h1: Map[String, String] = [:]
+	h1.Set("Host", "example.amazonaws.com")
+	h1.Set("X-Amz-Date", "20150830T123600Z")
+	let r1 = SigV4Request{
+		method: "GET"
+		service: "service"
+		region: "us-east-1"
+		host: "example.amazonaws.com"
+		path: "/"
+		query: "Param2=value2&Param1=value1"
+		headers: h1
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123600Z"
+	}
+	let s1 = match SignRequestV4(cfg, r1) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("query order sign failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(s1.GetOr("Authorization", "").EndsWith("Signature=b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"))
+
+	// 2. Official get-header-value-trim
+	let h2: Map[String, String] = [:]
+	h2.Set("Host", "example.amazonaws.com")
+	h2.Set("My-Header1", "    a   b   c ")
+	h2.Set("My-Header2", "    \"a   b   c\"  ")
+	h2.Set("X-Amz-Date", "20150830T123600Z")
+	let r2 = SigV4Request{
+		method: "GET"
+		service: "service"
+		region: "us-east-1"
+		host: "example.amazonaws.com"
+		path: "/"
+		query: ""
+		headers: h2
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123600Z"
+	}
+	let s2 = match SignRequestV4(cfg, r2) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("header trim sign failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(s2.GetOr("Authorization", "").EndsWith("SignedHeaders=host;my-header1;my-header2;x-amz-date, Signature=07c5e7e57b80b59aa26a367ce3d444469bc2db738d90ce9331dcd15132b937a7"))
+}
+
+@Test
+fun TestSigV4OfficialIamPostExample(t: ^testing.Test) {
+	let cfg = TestConfig()
+	let body = "Action=ListUsers&Version=2010-05-08"
+	let bodyHash = Sha256HexString(body)
+	t.Equal(bodyHash, "b6359072c78d70ebee1e81adcbab4f01bf2c23245fa365ef83fe8f1f955085e2")
+
+	let hdrs: Map[String, String] = [:]
+	hdrs.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	hdrs.Set("Host", "iam.amazonaws.com")
+	hdrs.Set("X-Amz-Date", "20150830T123600Z")
+	let req = SigV4Request{
+		method: "POST"
+		service: "iam"
+		region: "us-east-1"
+		host: "iam.amazonaws.com"
+		path: "/"
+		query: ""
+		headers: hdrs
+		bodyHashHex: bodyHash
+		amzDate: "20150830T123600Z"
+	}
+	let signed = match SignRequestV4(cfg, req) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("IAM POST sign failed: " + e.ToString())
+			return
+		}
+	}
+	let expected = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d76d0de3e0ffe5a7a23cfce21b99d6f4e5060aad86bd9dc7c617f224e5b492a"
+	t.Equal(signed.GetOr("Authorization", ""), expected)
+}
+
+@Test
+fun TestSigV4SessionTokenAndSecurityRejections(t: ^testing.Test) {
+	// Session token automatically added & signed.
+	var cfg = TestConfig()
+	cfg.sessionToken = "FwoGZXIvYXdzEXAMPLE"
+	let hdrs: Map[String, String] = [:]
+	let req = SigV4Request{
+		method: "GET"
+		service: "sqs"
+		region: "us-east-1"
+		host: "sqs.us-east-1.amazonaws.com"
+		path: "/"
+		query: ""
+		headers: hdrs
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123600Z"
+	}
+	let signed = match SignRequestV4(cfg, req) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("session token sign failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(signed.GetOr("X-Amz-Security-Token", ""), "FwoGZXIvYXdzEXAMPLE")
+	t.Assert(signed.GetOr("Authorization", "").Contains("x-amz-security-token"))
+	t.Assert(!signed.GetOr("Authorization", "").Contains(cfg.secretAccessKey))
+
+	// Empty credentials rejected.
+	let noKey = AwsConfig{
+		region: "us-east-1"
+		accessKeyId: ""
+		secretAccessKey: "secret-should-not-leak"
+	}
+	match SignRequestV4(noKey, req) {
+		.Ok(_) => t.Fail("empty accessKeyId must fail")
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), "Auth")
+			t.Assert(!e.ToString().Contains("secret-should-not-leak"))
+		}
+	}
+	let noSecret = AwsConfig{ region: "us-east-1"; accessKeyId: "AKIA"; secretAccessKey: "   " }
+	match SignRequestV4(noSecret, req) {
+		.Ok(_) => t.Fail("empty secretAccessKey must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "Auth")
+	}
+
+	// Secret key must never leak in CRLF credential error.
+	let badSecret = "SUPERSECRET\r\nInjected: 1"
+	let crlfSecretCfg = AwsConfig{ region: "us-east-1"; accessKeyId: "AKIA"; secretAccessKey: badSecret }
+	match SignRequestV4(crlfSecretCfg, req) {
+		.Ok(_) => t.Fail("CRLF secretAccessKey must fail")
+		.Err(e) => {
+			t.Equal(e.kind.ToString(), "Auth")
+			t.Assert(!e.ToString().Contains("SUPERSECRET"))
+		}
+	}
+
+	// CRLF in region, host, header name, header value, path, query.
+	let badRegionCfg = AwsConfig{
+		region: "us-east-1\r\nX: 1"
+		accessKeyId: "AKIA"
+		secretAccessKey: "SEC"
+	}
+	match SignRequestV4(badRegionCfg, req) {
+		.Ok(_) => t.Fail("CRLF region must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+	let badHostReq = SigV4Request{
+		method: "GET"
+		service: "sqs"
+		region: "us-east-1"
+		host: "sqs.local\r\nEvil: true"
+		path: "/"
+		query: ""
+		headers: hdrs
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123600Z"
+	}
+	match SignRequestV4(TestConfig(), badHostReq) {
+		.Ok(_) => t.Fail("CRLF host must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+	let badHdrs: Map[String, String] = [:]
+	badHdrs.Set("X-Custom", "ok\r\nInjected: 1")
+	let badHdrReq = SigV4Request{
+		method: "GET"
+		service: "sqs"
+		region: "us-east-1"
+		host: "sqs.local"
+		path: "/"
+		query: ""
+		headers: badHdrs
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "20150830T123600Z"
+	}
+	match SignRequestV4(TestConfig(), badHdrReq) {
+		.Ok(_) => t.Fail("CRLF header value must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+	let badDateReq = SigV4Request{
+		method: "GET"
+		service: "sqs"
+		region: "us-east-1"
+		host: "sqs.local"
+		path: "/"
+		query: ""
+		headers: hdrs
+		bodyHashHex: EMPTY_PAYLOAD_SHA256
+		amzDate: "2015-08-30"
+	}
+	match SignRequestV4(TestConfig(), badDateReq) {
+		.Ok(_) => t.Fail("malformed amzDate must fail")
+		.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+	}
+}
+
+@Test
+fun TestEndpointOverrideValidation(t: ^testing.Test) {
+	let bad = ["ftp://example.com", "file:///etc/passwd", "http://user:pass@127.0.0.1:4566", "http://127.0.0.1:4566\r\nX: 1", "http://127.0.0.1:99999", "http://127.0.0.1:abc", "https://", "http://127.0.0.1:4566?foo=bar", "http://127.0.0.1:4566#frag", "not-a-url"]
+	var i: I64 = 0
+	for i < bad.Len() {
+		match ParseEndpointOverride(bad[i]) {
+			.Ok(_) => t.Fail("expected rejection for endpoint: " + bad[i])
+			.Err(e) => t.Equal(e.kind.ToString(), "InvalidConfig")
+		}
+		i += 1
+	}
+
+	let ok1 = match ParseEndpointOverride("http://127.0.0.1:4566/") {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail("valid loopback failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ok1.scheme, "http")
+	t.Equal(ok1.host, "127.0.0.1")
+	t.Equal(ok1.port, 4566)
+	t.Equal(ok1.authority, "127.0.0.1:4566")
+	t.Equal(ok1.baseUrl, "http://127.0.0.1:4566")
+
+	let ok2 = match ParseEndpointOverride("https://LocalStack.Internal:8443/aws/") {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail("valid https failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(ok2.scheme, "https")
+	t.Equal(ok2.authority, "localstack.internal:8443")
+	t.Equal(ok2.basePath, "/aws")
+	t.Equal(ok2.baseUrl, "https://localstack.internal:8443/aws")
+	t.Equal(FormatAmzDate(2026, 12, 24, 9, 5, 7), "20261224T090507Z")
+}

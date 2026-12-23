@@ -1,0 +1,326 @@
+//! Thin HTTP clients for AWS SQS, DynamoDB, and SES built on `grove.http`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import grove.datetime
+import grove.err
+import grove.http as ghttp
+
+struct AwsTransport {
+	cfg: AwsConfig
+	endpoint: ParsedEndpoint
+	httpClient: ghttp.Client
+	service: String
+}
+
+fun CurrentAmzDate() -> String {
+	let now = datetime.DateTime.NowUtc()
+	FormatAmzDate(now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute(), now.Second())
+}
+
+fun BuildServiceEndpoint(cfg: AwsConfig, service: String) -> ParsedEndpoint ! AwsError {
+	if cfg.endpointOverride.Len() > 0 {
+		return ParseEndpointOverride(cfg.endpointOverride)
+	}
+	let host = if service == "email" { "email." + cfg.region + ".amazonaws.com" } else { service + "." + cfg.region + ".amazonaws.com" }
+	ParseEndpointOverride("https://" + host)
+}
+
+fun NewAwsTransport(cfg: AwsConfig, service: String) -> AwsTransport ! AwsError {
+	match ValidateConfig(cfg) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(e)
+	}
+	let ep = match BuildServiceEndpoint(cfg, service) {
+		.Ok(v) => v
+		.Err(e) => return .Err(e)
+	}
+	let opts = ghttp.ClientOptions{
+		connectTimeoutMs: cfg.timeoutMs
+		ioTimeoutMs: cfg.timeoutMs
+		maxResponseBytes: cfg.maxResponseBytes
+		followRedirects: false
+		maxRetries: 0
+	}
+	let hc = match ghttp.Client.New(opts) {
+		.Ok(c) => c
+		.Err(e) => return .Err(AwsError.InvalidConfig("HttpClientInit", e.ToString()))
+	}
+	.Ok(AwsTransport{
+		cfg: cfg
+		endpoint: ep
+		httpClient: hc
+		service: service
+	})
+}
+
+fun MapGroveError(e: err.GroveError) -> AwsError {
+	match e.kind {
+		.LimitExceeded => AwsError.LimitExceeded("ResponseTooLarge", e.message)
+		.InvalidConfig => AwsError.InvalidConfig("InvalidConfig", e.message)
+		.InvalidInput => AwsError.InvalidConfig("InvalidInput", e.message)
+		_ => AwsError.Http("HttpTransport", e.message, 0)
+	}
+}
+
+fun AwsPost(t: AwsTransport, body: String, extraHeaders: Map[String, String]) -> ghttp.Response ! AwsError {
+	let bodyHash = Sha256HexString(body)
+	let amzDate = CurrentAmzDate()
+	let reqPath = if t.endpoint.basePath.Len() > 0 { t.endpoint.basePath + "/" } else { "/" }
+	let req = SigV4Request{
+		method: "POST"
+		service: t.service
+		region: t.cfg.region
+		host: t.endpoint.authority
+		path: reqPath
+		query: ""
+		headers: extraHeaders
+		bodyHashHex: bodyHash
+		amzDate: amzDate
+	}
+	let signed = match SignRequestV4(t.cfg, req) {
+		.Ok(h) => h
+		.Err(e) => return .Err(e)
+	}
+	let targetUrl = t.endpoint.baseUrl + "/"
+	let bodyBytes = List[U8].WithCapacity(body.Len())
+	if body.Len() > 0 {
+		bodyBytes.AppendSlice(body.Bytes())
+	}
+	var rb = t.httpClient.Request("POST", targetUrl).BytesBody("", bodyBytes)
+	let keys = signed.Keys()
+	keys.Sort()
+	var i: I64 = 0
+	for i < keys.Len() {
+		let k = keys[i]
+		let v = signed.GetOr(k, "")
+		rb = rb.Header(k, v)
+		i += 1
+	}
+	match rb.Send() {
+		.Ok(resp) => {
+			if resp.body.Len() > t.cfg.maxResponseBytes {
+				return .Err(AwsError.LimitExceeded("ResponseTooLarge", "response body exceeds maxResponseBytes"))
+			}
+			.Ok(resp)
+		}
+		.Err(e) => .Err(MapGroveError(e))
+	}
+}
+
+/// Client for Amazon Simple Queue Service (SQS) using the Query/XML protocol.
+pub struct SqsClient {
+	transport: AwsTransport
+}
+
+def SqsClient {
+	/// Creates a validated SQS client.
+	pub fun New(cfg: AwsConfig) -> SqsClient ! AwsError {
+		let tr = match NewAwsTransport(cfg, "sqs") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		.Ok(SqsClient{ transport: tr })
+	}
+
+	/// Sends a message to `queueUrl`.
+	pub fun SendMessage(self, queueUrl: String, messageBody: String, delaySeconds: I64) -> SqsSendResult ! AwsError {
+		let body = match EncodeSqsSendMessageBody(queueUrl, messageBody, delaySeconds) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let text = resp.Text()
+		if !resp.Ok() {
+			return .Err(ParseAwsXmlError(text, resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		ParseSqsSendResponse(text, self.transport.cfg.maxResponseBytes)
+	}
+
+	/// Receives up to `maxMessages` (1..10) messages from `queueUrl`.
+	pub fun ReceiveMessages(self, queueUrl: String, maxMessages: I64, waitTimeSeconds: I64) -> List[SqsMessage] ! AwsError {
+		let body = match EncodeSqsReceiveMessagesBody(queueUrl, maxMessages, waitTimeSeconds) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let text = resp.Text()
+		if !resp.Ok() {
+			return .Err(ParseAwsXmlError(text, resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		ParseSqsReceiveResponse(text, self.transport.cfg.maxResponseBytes)
+	}
+
+	/// Deletes a message identified by `receiptHandle` from `queueUrl`.
+	pub fun DeleteMessage(self, queueUrl: String, receiptHandle: String) -> Unit ! AwsError {
+		let body = match EncodeSqsDeleteMessageBody(queueUrl, receiptHandle) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let text = resp.Text()
+		if !resp.Ok() {
+			return .Err(ParseAwsXmlError(text, resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		.Ok(.())
+	}
+
+	/// Closes idle pooled HTTP connections.
+	pub fun Close(self) {
+		self.transport.httpClient.CloseIdleConnections()
+	}
+}
+
+/// Client for Amazon DynamoDB (`application/x-amz-json-1.0`).
+pub struct DynamoClient {
+	transport: AwsTransport
+}
+
+def DynamoClient {
+	/// Creates a validated DynamoDB client.
+	pub fun New(cfg: AwsConfig) -> DynamoClient ! AwsError {
+		let tr = match NewAwsTransport(cfg, "dynamodb") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		.Ok(DynamoClient{ transport: tr })
+	}
+
+	/// Writes an item (`itemJson` is a DynamoDB AttributeValue JSON object).
+	pub fun PutItem(self, tableName: String, itemJson: String) -> Unit ! AwsError {
+		let body = match BuildDynamoPutItemJson(tableName, itemJson) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-amz-json-1.0")
+		hdrs.Set("X-Amz-Target", "DynamoDB_20120810.PutItem")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		if !resp.Ok() {
+			return .Err(ParseDynamoError(resp.Text(), resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		.Ok(.())
+	}
+
+	/// Reads an item by primary key (`keyJson` is a DynamoDB AttributeValue JSON object).
+	pub fun GetItem(self, tableName: String, keyJson: String, consistentRead: Bool) -> ?String ! AwsError {
+		let body = match BuildDynamoGetItemJson(tableName, keyJson, consistentRead) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-amz-json-1.0")
+		hdrs.Set("X-Amz-Target", "DynamoDB_20120810.GetItem")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let text = resp.Text()
+		if !resp.Ok() {
+			return .Err(ParseDynamoError(text, resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		ParseDynamoGetItemResponse(text, self.transport.cfg.maxResponseBytes)
+	}
+
+	/// Deletes an item by primary key.
+	pub fun DeleteItem(self, tableName: String, keyJson: String) -> Unit ! AwsError {
+		let body = match BuildDynamoDeleteItemJson(tableName, keyJson) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-amz-json-1.0")
+		hdrs.Set("X-Amz-Target", "DynamoDB_20120810.DeleteItem")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		if !resp.Ok() {
+			return .Err(ParseDynamoError(resp.Text(), resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		.Ok(.())
+	}
+
+	/// Executes a DynamoDB `Query` request.
+	pub fun Query(self, tableName: String, keyConditionExpr: String, exprAttrValuesJson: String, limit: I64) -> DynamoQueryResult ! AwsError {
+		let body = match BuildDynamoQueryJson(tableName, keyConditionExpr, exprAttrValuesJson, limit) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-amz-json-1.0")
+		hdrs.Set("X-Amz-Target", "DynamoDB_20120810.Query")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let text = resp.Text()
+		if !resp.Ok() {
+			return .Err(ParseDynamoError(text, resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		ParseDynamoQueryResponse(text, self.transport.cfg.maxResponseBytes)
+	}
+
+	/// Closes idle pooled HTTP connections.
+	pub fun Close(self) {
+		self.transport.httpClient.CloseIdleConnections()
+	}
+}
+
+/// Client for Amazon Simple Email Service (SES v1 Query/XML protocol).
+pub struct SesClient {
+	transport: AwsTransport
+}
+
+def SesClient {
+	/// Creates a validated SES client.
+	pub fun New(cfg: AwsConfig) -> SesClient ! AwsError {
+		let tr = match NewAwsTransport(cfg, "email") {
+			.Ok(v) => v
+			.Err(e) => return .Err(e)
+		}
+		.Ok(SesClient{ transport: tr })
+	}
+
+	/// Sends an email and returns the SES `MessageId`.
+	pub fun SendEmail(self, email: SesEmail) -> String ! AwsError {
+		let body = match BuildSesSendEmailBody(email) {
+			.Ok(b) => b
+			.Err(e) => return .Err(e)
+		}
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+		let resp = match AwsPost(self.transport, body, hdrs) {
+			.Ok(r) => r
+			.Err(e) => return .Err(e)
+		}
+		let text = resp.Text()
+		if !resp.Ok() {
+			return .Err(ParseAwsXmlError(text, resp.status, self.transport.cfg.maxResponseBytes))
+		}
+		ParseSesSendEmailResponse(text, self.transport.cfg.maxResponseBytes)
+	}
+
+	/// Closes idle pooled HTTP connections.
+	pub fun Close(self) {
+		self.transport.httpClient.CloseIdleConnections()
+	}
+}
