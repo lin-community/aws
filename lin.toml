@@ -1,7 +1,7 @@
 [package]
 name = "aws"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.1.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin AWS core SDK with SigV4 signing and SQS, DynamoDB, and SES clients."
 description_zh = "纯 Lin AWS 核心 SDK，内置 SigV4 签名与 SQS / DynamoDB / SES 客户端。"
