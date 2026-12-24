@@ -1,6 +1,6 @@
 [package]
 name = "aws"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin AWS core SDK with SigV4 signing and SQS, DynamoDB, and SES clients."
@@ -8,6 +8,6 @@ description_zh = "纯 Lin AWS 核心 SDK，内置 SigV4 签名与 SQS / DynamoDB
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/grove" = ">=0.3.3"
-"lin-community/crypto" = ">=0.1.8"
+"lin-community/grove" = ">=0.6.0"
+"lin-community/crypto" = ">=0.3.0"
 "lin-community/xml" = ">=0.1.0"
