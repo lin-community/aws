@@ -1,0 +1,88 @@
+# Lin Programming Language — LLM Reference (lin 0.21.0)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `src` [Requires: `HAS_NET`]
+Pure-Lin AWS core SDK: SigV4 signing and SQS, DynamoDB, and SES clients.
+- `pub const VERSION: String` — Library semantic version matching `lin.toml`.
+- `pub struct SqsClient { /* private fields */ }` — Client for Amazon Simple Queue Service (SQS) using the Query/XML protocol.
+- `pub fun SqsClient.New(cfg: AwsConfig) -> Result[SqsClient,AwsError]` — Creates a validated SQS client.
+- `pub fun SqsClient.SendMessage(self, queueUrl: String, messageBody: String, delaySeconds: I64) -> Result[SqsSendResult,AwsError]` — Sends a message to `queueUrl`.
+- `pub fun SqsClient.ReceiveMessages(self, queueUrl: String, maxMessages: I64, waitTimeSeconds: I64) -> Result[List[SqsMessage],AwsError]` — Receives up to `maxMessages` (1..10) messages from `queueUrl`.
+- `pub fun SqsClient.DeleteMessage(self, queueUrl: String, receiptHandle: String) -> Result[Unit,AwsError]` — Deletes a message identified by `receiptHandle` from `queueUrl`.
+- `pub fun SqsClient.Close(self)` — Closes idle pooled HTTP connections.
+- `pub struct DynamoClient { /* private fields */ }` — Client for Amazon DynamoDB (`application/x-amz-json-1.0`).
+- `pub fun DynamoClient.New(cfg: AwsConfig) -> Result[DynamoClient,AwsError]` — Creates a validated DynamoDB client.
+- `pub fun DynamoClient.PutItem(self, tableName: String, itemJson: String) -> Result[Unit,AwsError]` — Writes an item (`itemJson` is a DynamoDB AttributeValue JSON object).
+- `pub fun DynamoClient.GetItem(self, tableName: String, keyJson: String, consistentRead: Bool) -> Result[Option[String],AwsError]` — Reads an item by primary key (`keyJson` is a DynamoDB AttributeValue JSON object).
+- `pub fun DynamoClient.DeleteItem(self, tableName: String, keyJson: String) -> Result[Unit,AwsError]` — Deletes an item by primary key.
+- `pub fun DynamoClient.Query(self, tableName: String, keyConditionExpr: String, exprAttrValuesJson: String, limit: I64) -> Result[DynamoQueryResult,AwsError]` — Executes a DynamoDB `Query` request.
+- `pub fun DynamoClient.Close(self)` — Closes idle pooled HTTP connections.
+- `pub struct SesClient { /* private fields */ }` — Client for Amazon Simple Email Service (SES v1 Query/XML protocol).
+- `pub fun SesClient.New(cfg: AwsConfig) -> Result[SesClient,AwsError]` — Creates a validated SES client.
+- `pub fun SesClient.SendEmail(self, email: SesEmail) -> Result[String,AwsError]` — Sends an email and returns the SES `MessageId`.
+- `pub fun SesClient.Close(self)` — Closes idle pooled HTTP connections.
+- `pub fun BuildDynamoPutItemJson(tableName: String, itemJson: String) -> Result[String,AwsError]` — Builds the JSON payload for DynamoDB `PutItem`.
+- `pub fun BuildDynamoGetItemJson(tableName: String, keyJson: String, consistentRead: Bool) -> Result[String,AwsError]` — Builds the JSON payload for DynamoDB `GetItem`.
+- `pub fun BuildDynamoDeleteItemJson(tableName: String, keyJson: String) -> Result[String,AwsError]` — Builds the JSON payload for DynamoDB `DeleteItem`.
+- `pub fun BuildDynamoQueryJson(tableName: String, keyConditionExpr: String, exprAttrValuesJson: String, limit: I64) -> Result[String,AwsError]` — Builds the JSON payload for DynamoDB `Query`.
+- `pub fun ParseDynamoError(body: String, statusCode: I64, maxBytes: I64) -> AwsError` — Parses a DynamoDB JSON error body (`{"__type": "...", "message": "..."}`).
+- `pub fun ParseDynamoGetItemResponse(body: String, maxBytes: I64) -> Result[Option[String],AwsError]` — Parses a DynamoDB `GetItem` response, returning `.None` when `"Item"` is absent.
+- `pub fun ParseDynamoQueryResponse(body: String, maxBytes: I64) -> Result[DynamoQueryResult,AwsError]` — Parses a DynamoDB `Query` response.
+- `pub enum AwsErrorKind { InvalidConfig Auth Http Service Parse LimitExceeded }` — Machine-matchable category for AWS SDK failures.
+- `pub fun AwsErrorKind.ToString(self) -> String` — Returns the canonical name of this error kind.
+- `pub struct AwsError { pub kind: AwsErrorKind pub code: String pub message: String pub statusCode: I64 }` — Structured error returned by SigV4 signing and AWS service clients.
+- `pub fun AwsError.New(kind: AwsErrorKind, code: String, message: String, statusCode: I64) -> AwsError` — Constructs a new `AwsError`.
+- `pub fun AwsError.InvalidConfig(code: String, message: String) -> AwsError` — Creates an `.InvalidConfig` error.
+- `pub fun AwsError.Auth(code: String, message: String, statusCode: I64) -> AwsError` — Creates an `.Auth` error.
+- `pub fun AwsError.Http(code: String, message: String, statusCode: I64) -> AwsError` — Creates an `.Http` error.
+- `pub fun AwsError.Service(code: String, message: String, statusCode: I64) -> AwsError` — Creates a `.Service` error returned by AWS XML/JSON error payloads.
+- `pub fun AwsError.Parse(code: String, message: String) -> AwsError` — Creates a `.Parse` error.
+- `pub fun AwsError.LimitExceeded(code: String, message: String) -> AwsError` — Creates a `.LimitExceeded` error.
+- `pub fun AwsError.ToString(self) -> String` — Formats as `"aws [<Kind>] <code>: <message>"`.
+- `pub fun BuildSesSendEmailBody(email: SesEmail) -> Result[String,AwsError]` — Builds the `application/x-www-form-urlencoded` body for SES `SendEmail`.
+- `pub fun ParseSesSendEmailResponse(body: String, maxBytes: I64) -> Result[String,AwsError]` — Parses an SES `SendEmailResponse` XML payload and returns the `MessageId`.
+- `pub fun TrimAllHeaderValue(value: String) -> String` — AWS SigV4 Trimall: trims outer ASCII whitespace and collapses internal runs to a single space.
+- `pub fun CanonicalizePath(path: String, service: String) -> String` — Canonicalizes a URI path for SigV4 (defaults empty path to `/`, collapses duplicate slashes
+- `pub fun CanonicalizeQuery(query: String) -> String` — Canonicalizes a query string by RFC 3986 encoding and sorting by `(encodedKey, encodedValue)`.
+- `pub fun DeriveSigningKey(secretAccessKey: String, dateStamp: String, region: String, service: String) -> List[U8]` — Derives the binary SigV4 signing key (`kSigning`).
+- `pub fun SignRequestV4(cfg: AwsConfig, req: SigV4Request) -> Result[Map[String,String],AwsError]` — Signs an AWS request using Signature Version 4 (pure Sans-IO).
+- `pub fun FormatAmzDate(year: I64, month: I64, day: I64, hour: I64, minute: I64, second: I64) -> String` — Formats calendar components into `YYYYMMDDTHHMMSSZ`.
+- `pub fun EncodeSqsSendMessageBody(queueUrl: String, messageBody: String, delaySeconds: I64) -> Result[String,AwsError]` — Builds the `application/x-www-form-urlencoded` body for SQS `SendMessage`.
+- `pub fun EncodeSqsReceiveMessagesBody(queueUrl: String, maxMessages: I64, waitTimeSeconds: I64) -> Result[String,AwsError]` — Builds the `application/x-www-form-urlencoded` body for SQS `ReceiveMessage`.
+- `pub fun EncodeSqsDeleteMessageBody(queueUrl: String, receiptHandle: String) -> Result[String,AwsError]` — Builds the `application/x-www-form-urlencoded` body for SQS `DeleteMessage`.
+- `pub fun ParseAwsXml(body: String, maxBytes: I64) -> Result[xml.XmlDoc,AwsError]` — Parses an AWS XML document with strict size/depth/attribute budgets (DTD/XXE blocked by `xml`).
+- `pub fun ParseAwsXmlError(body: String, statusCode: I64, maxBytes: I64) -> AwsError` — Parses a standard AWS Query `<ErrorResponse>` XML payload into `AwsError`.
+- `pub fun ParseSqsSendResponse(body: String, maxBytes: I64) -> Result[SqsSendResult,AwsError]` — Parses an SQS `SendMessageResponse` XML payload.
+- `pub fun ParseSqsReceiveResponse(body: String, maxBytes: I64) -> Result[List[SqsMessage],AwsError]` — Parses an SQS `ReceiveMessageResponse` XML payload.
+- `pub const DEFAULT_MAX_RESPONSE_BYTES: I64` — Default maximum HTTP response size (16 MiB).
+- `pub const DEFAULT_TIMEOUT_MS: I64` — Default HTTP connect/read/write timeout in milliseconds (15s).
+- `pub struct AwsConfig { pub region: String pub accessKeyId: String pub secretAccessKey: String pub sessionToken: String pub endpointOverride: String pub maxResponseBytes: I64 pub timeoutMs: I64 }` — Configuration shared by `SignRequestV4` and all AWS service clients.
+- `pub struct SigV4Request { pub method: String pub service: String pub region: String pub host: String pub path: String pub query: String pub headers: Map[String,String] pub bodyHashHex: String pub amzDate: String }` — Canonical inputs for pure Sans-IO AWS Signature Version 4 signing.
+- `pub struct SqsMessage { pub messageId: String pub receiptHandle: String pub body: String pub md5OfBody: String }` — A message returned by `SqsClient.ReceiveMessages`.
+- `pub struct SqsSendResult { pub messageId: String pub md5OfBody: String }` — Response metadata returned by `SqsClient.SendMessage`.
+- `pub struct DynamoQueryResult { pub items: List[String] pub count: I64 pub scannedCount: I64 pub lastEvaluatedKeyJson: String }` — Query response returned by `DynamoClient.Query`.
+- `pub struct SesEmail { pub source: String pub toAddresses: List[String] pub subject: String pub textBody: String pub htmlBody: String }` — Parameters for `SesClient.SendEmail`.
+- `pub const EMPTY_PAYLOAD_SHA256: String` — Empty string SHA-256 hex digest.
+- `pub struct ParsedEndpoint { pub scheme: String pub host: String pub port: I64 pub authority: String pub basePath: String pub baseUrl: String }` — Parsed and validated HTTP/HTTPS endpoint URL.
+- `pub fun HasControlChars(s: String) -> Bool` — Returns `true` if `s` contains CR, LF, NUL, or any ASCII control byte (`< 0x20` or `0x7F`).
+- `pub fun UriEncode(s: String, encodeSlash: Bool) -> String` — Percent-encodes `s` per RFC 3986 / AWS SigV4 using uppercase hex digits.
+- `pub fun FormEncodeValue(s: String) -> String` — Encodes `s` for `application/x-www-form-urlencoded` bodies using RFC 3986 rules.
+- `pub fun EncodeSortedFormParams(params: List[AnonPos(String,String)]) -> String` — Encodes sorted `key=value` pairs as `application/x-www-form-urlencoded`.
+- `pub fun Sha256HexString(s: String) -> String` — Computes the lowercase hex SHA-256 digest of a UTF-8 string.
+- `pub fun Sha256HexBytes(data: Slice[U8]) -> String` — Computes the lowercase hex SHA-256 digest of raw bytes.
+- `pub fun ValidateConfig(cfg: AwsConfig) -> Result[Unit,AwsError]` — Validates credentials, region, numeric limits, and optional `endpointOverride`.
+- `pub fun ParseEndpointOverride(raw: String) -> Result[ParsedEndpoint,AwsError]` — Validates and parses an `http://` or `https://` endpoint override URL.
+- `pub fun ValidateAmzDate(amzDate: String) -> Result[Unit,AwsError]` — Validates AWS `X-Amz-Date` basic ISO-8601 UTC format (`YYYYMMDDTHHMMSSZ`).
+
